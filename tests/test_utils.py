@@ -68,6 +68,13 @@ def test_distribution_sampler():
     sample_val = sig_sampler.sample()
     assert 5.0 <= sample_val <= 7.0
 
+    # Zero scale (monodisperse / degenerate constant value)
+    for sig in ("uniform(0.7, 0.0)", "norm(0.7, 0.0)"):
+        mono_sampler = DistributionSampler.from_signature(sig, rng=rng)
+        assert mono_sampler.sample() == pytest.approx(0.7)
+        arr = mono_sampler.sample(size=10)
+        np.testing.assert_allclose(arr, 0.7)
+
 
 def test_load_dict(tmp_path):
     # Pass dict directly

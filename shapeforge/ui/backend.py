@@ -1,0 +1,690 @@
+"""
+Pure-Python Backend Helpers for the ShapeForge UI.
+==================================================
+
+Provides framework-agnostic services for YAML configuration validation,
+in-memory custom shape registration, 2D cell preview/tiling rendering,
+convergence diagnostics plotting, cell inspection, and multi-format exports.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import tempfile
+import zipfile
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import gbox as gb
+import numpy as np
+import yaml
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
+from matplotlib.patches import Circle as MplCircle
+
+from ..cell import (
+    Cell,
+    CellDomain2D,
+    get_shape_circles,
+    initialise_shapes_2d,
+)
+from ..config import ShapeForgeConfig
+from ..main import CellGenerationRecord, generate_cell_2d_detailed
+from ..optim import OptimisationResult
+from ..registry import ShapeRegistry
+
+MIME_TYPES: dict[str, str] = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "pdf": "application/pdf",
+    "json": "application/json",
+    "yaml": "text/yaml",
+    "yml": "text/yaml",
+    "pkl": "application/octet-stream",
+    "pickle": "application/octet-stream",
+    "npz": "application/octet-stream",
+    "zip": "application/zip",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ValidationResult:
+    """
+    Outcome of parsing and validating a YAML configuration string.
+
+    Parameters
+    ----------
+    valid : bool
+        True if YAML syntax, custom shapes, and schema checks all succeeded.
+    message : str
+        Concise human-readable status or error message.
+    summary : dict[str, Any]
+        Extracted summary metadata when valid (empty dict when invalid).
+    """
+
+    valid: bool
+    message: str
+    summary: dict[str, Any]
+
+
+def _materialize_custom_shapes(
+    temp_dir: Path,
+    custom_shape_filename: str | None = None,
+    custom_shape_code: str | None = None,
+) -> list[Path]:
+    """Write in-memory custom shape source code to disk and register it."""
+    loaded_paths: list[Path] = []
+    if custom_shape_code and custom_shape_code.strip():
+        fname = (custom_shape_filename or "custom_shapes.py").strip()
+        if not fname.endswith(".py"):
+            fname = f"{fname}.py"
+        # Ensure basename only to avoid escaping temp_dir
+        safe_name = Path(fname).name
+        target = temp_dir / safe_name
+        target.write_text(custom_shape_code, encoding="utf-8")
+        ShapeRegistry.load_file(target)
+        loaded_paths.append(target)
+    return loaded_paths
+
+
+def _load_yaml_and_config(
+    yaml_text: str,
+    temp_dir: Path,
+    custom_shape_filename: str | None = None,
+    custom_shape_code: str | None = None,
+) -> tuple[dict[str, Any], ShapeForgeConfig]:
+    """Parse YAML text, load optional custom shapes, and construct ShapeForgeConfig."""
+    if not yaml_text or not yaml_text.strip():
+        raise ValueError("YAML configuration cannot be empty.")
+
+    raw = yaml.safe_load(yaml_text)
+    if not isinstance(raw, dict):
+        raise ValueError("Configuration root must be a YAML mapping/dictionary.")
+
+    # Shallow-copy export section and direct output_dir into temp_dir during
+    # in-memory validation/runs so ExportConfig(mkdir=True) does not pollute cwd.
+    safe_raw = dict(raw)
+    if isinstance(safe_raw.get("export"), dict):
+        safe_export = dict(safe_raw["export"])
+        safe_export["output_dir"] = str(temp_dir / "ui_out")
+        safe_raw["export"] = safe_export
+
+    _materialize_custom_shapes(
+        temp_dir,
+        custom_shape_filename=custom_shape_filename,
+        custom_shape_code=custom_shape_code,
+    )
+    cfg = ShapeForgeConfig.from_dict(safe_raw, base_dir=temp_dir)
+    return safe_raw, cfg
+
+
+def validate_yaml_text(
+    yaml_text: str,
+    custom_shape_filename: str | None = None,
+    custom_shape_code: str | None = None,
+) -> ValidationResult:
+    """
+    Validate a YAML configuration string and optional custom shape Python source.
+
+    Parameters
+    ----------
+    yaml_text : str
+        Raw YAML configuration text.
+    custom_shape_filename : str or None, optional
+        Filename for inline custom shape code (e.g. ``'cshape.py'``).
+    custom_shape_code : str or None, optional
+        Python source defining custom :class:`gbox.Shape2D` subclasses.
+
+    Returns
+    -------
+    ValidationResult
+        Validation flag, message, and config summary.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            _, cfg = _load_yaml_and_config(
+                yaml_text,
+                Path(tmp),
+                custom_shape_filename=custom_shape_filename,
+                custom_shape_code=custom_shape_code,
+            )
+        except Exception as exc:
+            return ValidationResult(
+                valid=False,
+                message=f"{type(exc).__name__}: {exc}",
+                summary={},
+            )
+
+    total_vf = sum(s.volume_fraction for s in cfg.shapes)
+    bounds = cfg.domain.bounds
+    summary = {
+        "title": cfg.metadata.title,
+        "num_cells": cfg.num_cells,
+        "num_phases": len(cfg.shapes),
+        "phase_names": [s.name for s in cfg.shapes],
+        "total_vf": round(total_vf, 4),
+        "periodicity": cfg.packing.periodicity,
+        "init_method": cfg.solver.init_method,
+        "domain_str": (
+            f"[{bounds.x_min:g}, {bounds.x_max:g}] x [{bounds.y_min:g}, {bounds.y_max:g}]"
+        ),
+    }
+    pbc_tag = "Periodic" if cfg.packing.periodicity else "Non-periodic"
+    msg = (
+        f"Valid config: {cfg.num_cells} cell(s), {len(cfg.shapes)} phase(s), "
+        f"target VF={total_vf:.2f}, {pbc_tag}"
+    )
+    return ValidationResult(valid=True, message=msg, summary=summary)
+
+
+def preview_initial_cells(
+    yaml_text: str,
+    custom_shape_filename: str | None = None,
+    custom_shape_code: str | None = None,
+) -> list[Cell]:
+    """
+    Initialize unrelaxed 2D unit cells cleanly in memory without running optimization.
+
+    Parameters
+    ----------
+    yaml_text : str
+        Raw YAML configuration text.
+    custom_shape_filename : str or None, optional
+        Filename for inline custom shape code.
+    custom_shape_code : str or None, optional
+        Python source defining custom shapes.
+
+    Returns
+    -------
+    list of Cell
+        List of initialized cells (with periodic wrapping if enabled).
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        _, cfg = _load_yaml_and_config(
+            yaml_text,
+            Path(tmp),
+            custom_shape_filename=custom_shape_filename,
+            custom_shape_code=custom_shape_code,
+        )
+
+    cells: list[Cell] = []
+    for index in range(cfg.num_cells):
+        rng_seed = cfg.metadata.rng_seed + index
+        rng = np.random.default_rng(seed=rng_seed)
+        cell_domain = CellDomain2D(bounds=cfg.domain.bounds)
+        shapes = initialise_shapes_2d(
+            cell_domain,
+            cfg.shapes,
+            rng=rng,
+            init_method=cfg.solver.init_method,
+        )
+        if cfg.packing.adjust_bounds_to_exact_vf:
+            target_vf = sum(s.volume_fraction for s in cfg.shapes)
+            if target_vf > 0.0:
+                actual_area = shapes.area
+                required_domain_area = actual_area / target_vf
+                scale = np.sqrt(required_domain_area / cell_domain.area)
+                x_min, x_max = cell_domain.x_bounds
+                y_min, y_max = cell_domain.y_bounds
+                new_x_max = x_min + (x_max - x_min) * scale
+                new_y_max = y_min + (y_max - y_min) * scale
+                cell_domain = CellDomain2D(
+                    gb.Bounds2DRectangular(x_min, y_min, new_x_max, new_y_max)
+                )
+
+        cell = Cell(cell_domain, shapes)
+        if cfg.packing.periodicity:
+            cell = cell.make_periodic()
+        cells.append(cell)
+    return cells
+
+
+def run_generation_in_memory(
+    yaml_text: str,
+    custom_shape_filename: str | None = None,
+    custom_shape_code: str | None = None,
+    progress_callback: Callable[[int, int, int, int, float, float], bool | None]
+    | None = None,
+    on_cell_complete: Callable[[CellGenerationRecord], None] | None = None,
+) -> list[CellGenerationRecord]:
+    """
+    Execute full 2D cell generation and optimization in memory without writing files.
+
+    Parameters
+    ----------
+    yaml_text : str
+        Raw YAML configuration text.
+    custom_shape_filename : str or None, optional
+        Filename for inline custom shape code.
+    custom_shape_code : str or None, optional
+        Python source defining custom shapes.
+    progress_callback : callable, optional
+        Progress callback invoked during NM-SPG iterations.
+    on_cell_complete : callable, optional
+        Callback invoked as soon as each cell in the batch completes.
+
+    Returns
+    -------
+    list of CellGenerationRecord
+        Records containing initial cells, final cells, solver histories, and timing.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        raw_cfg, _ = _load_yaml_and_config(
+            yaml_text,
+            Path(tmp),
+            custom_shape_filename=custom_shape_filename,
+            custom_shape_code=custom_shape_code,
+        )
+        temp_cfg_path = Path(tmp) / "ui_config.yaml"
+        temp_cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+
+        return generate_cell_2d_detailed(
+            temp_cfg_path,
+            export_files=False,
+            p_bar=False,
+            progress_callback=progress_callback,
+            on_cell_complete=on_cell_complete,
+        )
+
+
+def _array_to_png_bytes(arr: np.ndarray, dpi: int = 120) -> bytes:
+    """Encode a 2D grayscale or 3D RGB uint8 NumPy array directly into PNG bytes."""
+    import matplotlib.image as mpimg
+
+    buf = io.BytesIO()
+    if arr.ndim == 2:
+        mpimg.imsave(buf, arr, cmap="gray", vmin=0, vmax=255, format="png")
+    else:
+        mpimg.imsave(buf, arr, format="png")
+    return buf.getvalue()
+
+
+def bytes_to_data_url(data: bytes, mime_type: str = "image/png") -> str:
+    """Encode binary bytes into a base64 ``data:`` URL suitable for ``<img>`` tags."""
+    encoded = base64.b64encode(data).decode("ascii")
+    return f"data:{mime_type};base64,{encoded}"
+
+
+def _draw_contact_circles(ax: Any, cell: Cell, offset_x: float = 0.0, offset_y: float = 0.0) -> None:
+    """Overlay shape approximation circles onto a Matplotlib Axes."""
+    for shape in cell.shapes:
+        for cx, cy, rad in get_shape_circles(shape):
+            circle_patch = MplCircle(
+                (float(cx) + offset_x, float(cy) + offset_y),
+                float(rad),
+                fill=False,
+                edgecolor="#22d3ee",
+                linewidth=0.8,
+                alpha=0.8,
+            )
+            ax.add_patch(circle_patch)
+
+
+def render_cell_png_bytes(
+    cell: Cell,
+    *,
+    mode: str = "final",
+    initial_cell: Cell | None = None,
+    periodic_tile: bool = False,
+    show_contact_circles: bool = False,
+    background: Any = 0,
+    foreground: Any = 255,
+    size: tuple[int, int] = (512, 512),
+    dpi: int = 120,
+) -> bytes:
+    """
+    Render a 2D unit cell preview as PNG bytes in memory.
+
+    Supports single-cell views (``'final'`` or ``'initial'``), side-by-side
+    comparison (``'side_by_side'``), 2x2 periodic seam tiling, and optional
+    contact-circle approximation overlays.
+
+    Parameters
+    ----------
+    cell : Cell
+        Primary cell to render.
+    mode : {'final', 'initial', 'side_by_side'}, optional
+        Viewing mode (default: ``'final'``).
+    initial_cell : Cell or None, optional
+        Initial cell used when ``mode`` is ``'initial'`` or ``'side_by_side'``.
+    periodic_tile : bool, optional
+        If True, replicates the view into a 2x2 periodic grid (default: False).
+    show_contact_circles : bool, optional
+        If True, overlays the circle decompositions used by overlap optimization.
+    background : Any, optional
+        Background color specification (default: 0).
+    foreground : Any, optional
+        Inclusion foreground color specification (default: 255).
+    size : tuple of (int, int), optional
+        Pixel resolution for rasterization (default: (512, 512)).
+    dpi : int, optional
+        Figure DPI for annotated overlays (default: 120).
+
+    Returns
+    -------
+    bytes
+        PNG-encoded image bytes.
+    """
+    plot_kwargs = {
+        "size": size,
+        "background": background,
+        "foreground": foreground,
+        "dpi": dpi,
+    }
+
+    if mode == "side_by_side" and initial_cell is not None:
+        img_init = initial_cell.plot(f_path=None, **plot_kwargs)
+        img_final = cell.plot(f_path=None, **plot_kwargs)
+
+        fig = Figure(figsize=(10.5, 5.2), dpi=dpi, facecolor="#ffffff")
+        FigureCanvasAgg(fig)
+        for ax_idx, (sub_cell, sub_img, title) in enumerate(
+            [
+                (initial_cell, img_init, "Initial Packing"),
+                (cell, img_final, "Final Optimised"),
+            ],
+            start=1,
+        ):
+            ax = fig.add_subplot(1, 2, ax_idx)
+            x_min, x_max = sub_cell.domain.x_bounds
+            y_min, y_max = sub_cell.domain.y_bounds
+            cmap = "gray" if sub_img.ndim == 2 else None
+            ax.imshow(
+                sub_img,
+                cmap=cmap,
+                vmin=0 if cmap else None,
+                vmax=255 if cmap else None,
+                origin="upper",
+                extent=(x_min, x_max, y_min, y_max),
+            )
+            if show_contact_circles:
+                _draw_contact_circles(ax, sub_cell)
+            ax.set_title(title, fontsize=11, fontweight="bold")
+            ax.set_xlabel("x")
+            ax.set_ylabel("y")
+            ax.set_aspect("equal")
+
+        fig.tight_layout()
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=dpi)
+        return buf.getvalue()
+
+    target_cell = initial_cell if (mode == "initial" and initial_cell is not None) else cell
+    img = target_cell.plot(f_path=None, **plot_kwargs)
+
+    if not periodic_tile and not show_contact_circles:
+        return _array_to_png_bytes(img, dpi=dpi)
+
+    x_min, x_max = target_cell.domain.x_bounds
+    y_min, y_max = target_cell.domain.y_bounds
+    lx = x_max - x_min
+    ly = y_max - y_min
+
+    fig = Figure(figsize=(6.0, 6.0), dpi=dpi, facecolor="#ffffff")
+    FigureCanvasAgg(fig)
+    ax = fig.add_subplot(1, 1, 1)
+
+    if periodic_tile:
+        row_img = np.concatenate([img, img], axis=1)
+        tiled_img = np.concatenate([row_img, row_img], axis=0)
+        cmap = "gray" if tiled_img.ndim == 2 else None
+        ax.imshow(
+            tiled_img,
+            cmap=cmap,
+            vmin=0 if cmap else None,
+            vmax=255 if cmap else None,
+            origin="upper",
+            extent=(x_min, x_min + 2.0 * lx, y_min, y_min + 2.0 * ly),
+        )
+        ax.axvline(x_max, color="#f59e0b", linestyle="--", linewidth=1.2, alpha=0.9)
+        ax.axhline(y_max, color="#f59e0b", linestyle="--", linewidth=1.2, alpha=0.9)
+        if show_contact_circles:
+            for ox in (0.0, lx):
+                for oy in (0.0, ly):
+                    _draw_contact_circles(ax, target_cell, offset_x=ox, offset_y=oy)
+        ax.set_title("2x2 Periodic Tiling", fontsize=11, fontweight="bold")
+    else:
+        cmap = "gray" if img.ndim == 2 else None
+        ax.imshow(
+            img,
+            cmap=cmap,
+            vmin=0 if cmap else None,
+            vmax=255 if cmap else None,
+            origin="upper",
+            extent=(x_min, x_max, y_min, y_max),
+        )
+        if show_contact_circles:
+            _draw_contact_circles(ax, target_cell)
+        ax.set_title("Contact Circle Approximations", fontsize=11, fontweight="bold")
+
+    ax.set_xlabel("x")
+    ax.set_ylabel("y")
+    ax.set_aspect("equal")
+    fig.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=dpi)
+    return buf.getvalue()
+
+
+def render_convergence_png_bytes(sol: OptimisationResult, dpi: int = 120) -> bytes:
+    """
+    Render NM-SPG objective value and gradient norm histories to PNG bytes.
+
+    Parameters
+    ----------
+    sol : OptimisationResult
+        Optimization result containing ``f_history`` and ``g_norm_history``.
+    dpi : int, optional
+        Output figure DPI (default: 120).
+
+    Returns
+    -------
+    bytes
+        PNG-encoded figure bytes.
+    """
+    fig = Figure(figsize=(9.5, 4.8), dpi=dpi, facecolor="#ffffff")
+    FigureCanvasAgg(fig)
+    ax_f = fig.add_subplot(2, 1, 1)
+    ax_g = fig.add_subplot(2, 1, 2)
+
+    f_hist = sol.f_history or []
+    g_hist = sol.g_norm_history or []
+
+    if f_hist:
+        ax_f.plot(range(len(f_hist)), f_hist, color="#dc2626", lw=1.6, label="Objective f(x)")
+        if any(v > 0 for v in f_hist):
+            ax_f.set_yscale("log")
+        ax_f.legend(loc="upper right")
+    ax_f.set_ylabel("f(x)")
+    ax_f.grid(True, alpha=0.3)
+
+    if g_hist:
+        ax_g.plot(
+            range(len(g_hist)),
+            g_hist,
+            color="#1e293b",
+            lw=1.6,
+            label=r"Gradient norm $\|g\|_\infty$",
+        )
+        if any(v > 0 for v in g_hist):
+            ax_g.set_yscale("log")
+        ax_g.legend(loc="upper right")
+    ax_g.set_xlabel("Iteration")
+    ax_g.set_ylabel(r"$\|g\|_\infty$")
+    ax_g.grid(True, alpha=0.3)
+
+    fig.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=dpi)
+    return buf.getvalue()
+
+
+def compute_cell_metrics(
+    cell: Cell, record: CellGenerationRecord | None = None
+) -> dict[str, Any]:
+    """
+    Compute geometric, volume-fraction, and solver diagnostics for a unit cell.
+
+    Parameters
+    ----------
+    cell : Cell
+        Target cell to inspect.
+    record : CellGenerationRecord or None, optional
+        Optional generation record supplying solver statistics.
+
+    Returns
+    -------
+    dict[str, Any]
+        Dictionary of summary metrics ready for UI display.
+    """
+    counts = {cls.__name__: cnt for cls, cnt in cell.shapes.get_count().items()}
+    x_min, x_max = cell.domain.x_bounds
+    y_min, y_max = cell.domain.y_bounds
+    metrics: dict[str, Any] = {
+        "bounds": f"[{x_min:g}, {x_max:g}] x [{y_min:g}, {y_max:g}]",
+        "domain_area": round(float(cell.domain.area), 4),
+        "total_inclusions": len(cell.shapes),
+        "primary_inclusions": len(cell.primary_shapes),
+        "periodic_copies": len(cell.periodic_shapes),
+        "realized_vf": round(float(cell.shapes.area_fraction(cell.domain.area)), 4),
+        "phase_counts": counts,
+        "bbox_overlaps": len(cell.shapes.get_bbox_overlap_pairs()),
+    }
+    if record is not None:
+        sol = record.optimisation_result
+        final_f = sol.f_history[-1] if sol.f_history else float("nan")
+        metrics.update(
+            {
+                "index": record.index,
+                "seed": record.seed,
+                "status": sol.status,
+                "failure_message": sol.failure_message,
+                "iter_count": sol.iter_count,
+                "final_f": f"{final_f:.3e}",
+                "elapsed_seconds": round(record.elapsed_seconds, 3),
+            }
+        )
+    return metrics
+
+
+def export_cell_bytes(
+    cell: Cell,
+    fmt: str,
+    *,
+    plot_kwargs: dict[str, Any] | None = None,
+) -> tuple[bytes, str]:
+    """
+    Serialize or render a Cell into downloadable bytes and a MIME type.
+
+    Parameters
+    ----------
+    cell : Cell
+        Cell to export.
+    fmt : str
+        Target format (e.g. ``'png'``, ``'pdf'``, ``'jpg'``, ``'json'``, ``'yaml'``,
+        ``'pkl'``, ``'npz'``).
+    plot_kwargs : dict, optional
+        Plotting keyword arguments forwarded to :meth:`Cell.plot` for image formats.
+
+    Returns
+    -------
+    tuple of (bytes, str)
+        ``(payload_bytes, mime_type)``.
+    """
+    fmt_l = fmt.lower().lstrip(".")
+    mime = MIME_TYPES.get(fmt_l, "application/octet-stream")
+    p_kwargs = dict(
+        plot_kwargs
+        or {"size": (512, 512), "background": 0, "foreground": 255, "dpi": 100}
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out_path = Path(tmp) / f"cell.{fmt_l}"
+        if fmt_l in ("png", "jpg", "jpeg", "pdf"):
+            cell.plot(f_path=out_path, **p_kwargs)
+        else:
+            cell.save(f_path=out_path, overwrite=True)
+        return out_path.read_bytes(), mime
+
+
+def export_batch_zip_bytes(
+    records: list[CellGenerationRecord],
+    yaml_text: str,
+    formats: list[str] | None = None,
+    *,
+    plot_kwargs: dict[str, Any] | None = None,
+) -> bytes:
+    """
+    Package all generated cells, convergence plots, and YAML config into a ZIP archive.
+
+    Parameters
+    ----------
+    records : list of CellGenerationRecord
+        Completed cell generation records.
+    yaml_text : str
+        Source YAML configuration text.
+    formats : list of str, optional
+        Per-cell export formats to include (default: ``['png', 'json']``).
+    plot_kwargs : dict, optional
+        Plotting keyword arguments forwarded to :meth:`Cell.plot`.
+
+    Returns
+    -------
+    bytes
+        ZIP archive bytes.
+    """
+    export_fmts = formats or ["png", "json"]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("config.yaml", yaml_text)
+        for rec in records:
+            for fmt in export_fmts:
+                data, _ = export_cell_bytes(
+                    rec.final_cell, fmt, plot_kwargs=plot_kwargs
+                )
+                zf.writestr(f"final_{rec.index}.{fmt.lower()}", data)
+            conv_bytes = render_convergence_png_bytes(rec.optimisation_result)
+            zf.writestr(f"fg_variation_{rec.index}.png", conv_bytes)
+    return buf.getvalue()
+
+
+def load_cell_from_bytes(
+    filename: str,
+    content: bytes,
+    custom_shape_filename: str | None = None,
+    custom_shape_code: str | None = None,
+) -> Cell:
+    """
+    Deserialize a saved Cell from uploaded file bytes.
+
+    Parameters
+    ----------
+    filename : str
+        Original filename (determines parser via extension).
+    content : bytes
+        Raw uploaded file bytes.
+    custom_shape_filename : str or None, optional
+        Optional custom shape Python filename.
+    custom_shape_code : str or None, optional
+        Optional custom shape Python source to register before loading.
+
+    Returns
+    -------
+    Cell
+        Reconstructed unit cell instance.
+    """
+    ext = Path(filename).suffix.lower() or ".json"
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        _materialize_custom_shapes(
+            tmp_dir,
+            custom_shape_filename=custom_shape_filename,
+            custom_shape_code=custom_shape_code,
+        )
+        file_path = tmp_dir / f"uploaded{ext}"
+        file_path.write_bytes(content)
+        return Cell.load(file_path)

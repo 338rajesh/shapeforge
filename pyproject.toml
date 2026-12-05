@@ -31,6 +31,12 @@ dependencies = [
 ]
 requires-python = ">=3.14"
 
+[project.optional-dependencies]
+ui = [
+    "trame>=4.0",
+    "trame-vuetify>=3.3",
+]
+
 [dependency-groups]
 dev = [
     "ipykernel~=7.3",
@@ -49,6 +55,7 @@ Documentation = "https://shapeforge.readthedocs.io"
 # add `shapeforge` command to PATH
 [project.scripts]
 shapeforge = "shapeforge.main:main"
+shapeforge-ui = "shapeforge.ui:main"
 
 [tool.setuptools.packages.find]
 # exclude any top-level dirs that should not be packaged (e.g. scratch)

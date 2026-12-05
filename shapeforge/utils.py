@@ -44,12 +44,13 @@ class DistributionSpec:
         Location parameter of the distribution (e.g. lower bound for uniform,
         mean for normal).
     scale : float
-        Scale parameter of the distribution. Must be strictly positive ($> 0$).
+        Scale parameter of the distribution. Must be non-negative ($>= 0$).
+        When set to ``0.0``, sampling yields constant ``loc`` values.
 
     Raises
     ------
     ValueError
-        If ``scale <= 0`` or if ``distribution`` is not a recognized continuous
+        If ``scale < 0`` or if ``distribution`` is not a recognized continuous
         distribution in ``scipy.stats``.
 
     Examples
@@ -68,7 +69,7 @@ class DistributionSpec:
 
     def __post_init__(self) -> None:
         """Validate distribution name and parameter bounds."""
-        Validator.as_float(self.scale, low=0.0, closed_bounds=False)
+        Validator.as_float(self.scale, low=0.0, closed_bounds=True)
 
         rv: stats.rv_continuous | None = getattr(stats, self.distribution, None)
         if rv is None or not hasattr(rv, "rvs"):
