@@ -35,6 +35,8 @@ Modules Overview
      - Statistical distribution samplers, signature parsers, and convergence plotting helpers.
    * - :doc:`api/main`
      - CLI parsing, workflow pipeline orchestration, and multi-format exporters.
+   * - :doc:`api/ui`
+     - Interactive Trame web studio launcher, built-in presets, and in-memory UI backend helpers.
 
 .. toctree::
    :maxdepth: 1
@@ -51,3 +53,4 @@ Modules Overview
    api/profiler
    api/utils
    api/main
+   api/ui

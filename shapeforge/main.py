@@ -13,7 +13,8 @@ from __future__ import annotations
 import argparse
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -22,15 +23,51 @@ import numpy as np
 
 from .cell import Cell, CellDomain2D, initialise_shapes_2d
 from .config import ShapeForgeConfig
+from .optim import OptimisationResult
 from .overlap_optim import CellShapes2DOverlap
 from .utils import _load_dict, get_logger, plot_f_and_g_norms
 
 logger = get_logger(__name__)
 
 
+@dataclass(frozen=True, slots=True)
+class CellGenerationRecord:
+    """
+    Complete record of a single generated 2D unit cell and its optimisation run.
+
+    Parameters
+    ----------
+    index : int
+        Zero-based cell index within the generation batch.
+    seed : int
+        Random number generator seed used for this cell.
+    initial_cell : Cell
+        Initial unrelaxed cell prior to overlap resolution.
+    final_cell : Cell
+        Final cell after overlap resolution (and periodic wrapping if enabled).
+    optimisation_result : OptimisationResult
+        Detailed solver convergence status, evaluation counts, and histories.
+    elapsed_seconds : float
+        Total wall-clock time spent generating and optimising this cell.
+    """
+
+    index: int
+    seed: int
+    initial_cell: Cell
+    final_cell: Cell
+    optimisation_result: OptimisationResult
+    elapsed_seconds: float
+
+
 def _generate_cell_2d_core(
     cfg: ShapeForgeConfig,
-) -> Sequence[tuple[Cell, Cell]]:
+    *,
+    export_files: bool = True,
+    p_bar: bool = True,
+    progress_callback: Callable[[int, int, int, int, float, float], bool | None]
+    | None = None,
+    on_cell_complete: Callable[[CellGenerationRecord], None] | None = None,
+) -> list[CellGenerationRecord]:
     """
     Execute the core cell generation loop across all requested unit cells.
 
@@ -38,18 +75,30 @@ def _generate_cell_2d_core(
     ----------
     cfg : ShapeForgeConfig
         Fully validated configuration object.
+    export_files : bool, optional
+        Whether to write cell images, serialized data files, and convergence plots
+        to ``cfg.export.output_dir`` (default: True).
+    p_bar : bool, optional
+        Whether to print solver iteration progress to stdout (default: True).
+    progress_callback : callable, optional
+        Callback invoked on solver iterations with
+        ``(cell_index, num_cells, iteration, iter_max, f_value, d_inf_norm)``.
+        Returning ``False`` cancels generation.
+    on_cell_complete : callable, optional
+        Callback invoked immediately after each cell finishes with its
+        :class:`CellGenerationRecord`.
 
     Returns
     -------
-    Sequence of tuple of (Cell, Cell)
-        List of 2-tuples ``(initial_cell, final_cell)`` for each generated unit cell.
+    list of CellGenerationRecord
+        Records for all generated unit cells in the batch (may be fewer than
+        ``cfg.num_cells`` if cancelled early).
     """
     out_dir = Path(cfg.export.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if export_files:
+        out_dir.mkdir(parents=True, exist_ok=True)
 
-    cells: list[tuple[Cell, Cell]] = [
-        (None, None) for _ in range(cfg.num_cells)  # type: ignore[misc]
-    ]
+    records: list[CellGenerationRecord] = []
 
     solver_options: dict[str, Any] = {
         "method": "nmspg",
@@ -63,7 +112,7 @@ def _generate_cell_2d_core(
         "sigma1": 0.1,
         "sigma2": 0.9,
         "ls_iter_max": 20,
-        "p_bar": True,
+        "p_bar": p_bar,
     }
     opt_user_cfg = dict(cfg.solver.optimiser)
     if "name" in opt_user_cfg:
@@ -135,18 +184,21 @@ def _generate_cell_2d_core(
             initial_export = initial_copy
 
         # Render/export initial cell
-        initial_arr = None
-        for fmt in img_formats:
-            initial_arr = initial_export.plot(
-                f_path=out_dir / f"initial_{index}.{fmt}", **plot_kwargs
-            )
-        if initial_arr is None and cfg.export.as_array:
-            initial_arr = initial_export.plot(f_path=None, **plot_kwargs)
+        if export_files:
+            initial_arr = None
+            for fmt in img_formats:
+                initial_arr = initial_export.plot(
+                    f_path=out_dir / f"initial_{index}.{fmt}", **plot_kwargs
+                )
+            if initial_arr is None and cfg.export.as_array:
+                initial_arr = initial_export.plot(f_path=None, **plot_kwargs)
 
-        for fmt in data_formats:
-            initial_export.save(
-                f_path=out_dir / f"initial_{index}.{fmt}", overwrite=True
-            )
+            for fmt in data_formats:
+                initial_export.save(
+                    f_path=out_dir / f"initial_{index}.{fmt}", overwrite=True
+                )
+        else:
+            initial_arr = None
 
         logger.debug("  A copy of the cell is created for comparison")
 
@@ -164,15 +216,32 @@ def _generate_cell_2d_core(
             rng=rng,
         )
 
-        solution = overlap_problem.solve(**solver_options)
+        cancelled = [False]
+        per_cell_solver_options = dict(solver_options)
+        if progress_callback is not None:
+            iter_max_val = int(per_cell_solver_options.get("iter_max", 1000))
 
-        print()
+            def _cell_callback(it: int, f_val: float, d_norm: float) -> bool | None:
+                res = progress_callback(
+                    index, cfg.num_cells, it, iter_max_val, f_val, d_norm
+                )
+                if res is False:
+                    cancelled[0] = True
+                return res
+
+            per_cell_solver_options["callback"] = _cell_callback
+
+        solution = overlap_problem.solve(**per_cell_solver_options)
+
+        if p_bar:
+            print()
+        elapsed = time.perf_counter() - t0
         final_f = solution.f_history[-1] if solution.f_history else float("nan")
         logger.info(
             f"[status: {solution.status}]"
             f"[f: {final_f:.4e}]"
             f"[iter count: {solution.iter_count}]"
-            f"[Time: {(time.perf_counter() - t0):4.3f}sec]"
+            f"[Time: {elapsed:4.3f}sec]"
         )
         if solution.status == "failure" and solution.failure_message:
             logger.warning(f"  {solution.failure_message}")
@@ -195,29 +264,153 @@ def _generate_cell_2d_core(
         else:
             final_cell = cell
 
-        final_arr = None
-        for fmt in img_formats:
-            final_arr = final_cell.plot(
-                f_path=out_dir / f"final_{index}.{fmt}", **plot_kwargs
+        if export_files:
+            final_arr = None
+            for fmt in img_formats:
+                final_arr = final_cell.plot(
+                    f_path=out_dir / f"final_{index}.{fmt}", **plot_kwargs
+                )
+            if final_arr is None and cfg.export.as_array:
+                final_arr = final_cell.plot(f_path=None, **plot_kwargs)
+
+            for fmt in data_formats:
+                final_cell.save(
+                    f_path=out_dir / f"final_{index}.{fmt}", overwrite=True
+                )
+
+            if cfg.export.as_array:
+                if initial_arr is not None:
+                    np.save(out_dir / f"initial_{index}.npy", initial_arr)
+                if final_arr is not None:
+                    np.save(out_dir / f"final_{index}.npy", final_arr)
+
+            plot_f_and_g_norms(
+                sol=solution,
+                f_path=out_dir / f"fg_variation_{index}.png",
             )
-        if final_arr is None and cfg.export.as_array:
-            final_arr = final_cell.plot(f_path=None, **plot_kwargs)
 
-        for fmt in data_formats:
-            final_cell.save(f_path=out_dir / f"final_{index}.{fmt}", overwrite=True)
-
-        if cfg.export.as_array:
-            if initial_arr is not None:
-                np.save(out_dir / f"initial_{index}.npy", initial_arr)
-            if final_arr is not None:
-                np.save(out_dir / f"final_{index}.npy", final_arr)
-
-        plot_f_and_g_norms(
-            sol=solution,
-            f_path=out_dir / f"fg_variation_{index}.png",
+        record = CellGenerationRecord(
+            index=index,
+            seed=rng_seed,
+            initial_cell=initial_export,
+            final_cell=final_cell,
+            optimisation_result=solution,
+            elapsed_seconds=elapsed,
         )
-        cells[index] = (initial_export, final_cell)
-    return cells
+        records.append(record)
+        if on_cell_complete is not None:
+            on_cell_complete(record)
+        if cancelled[0]:
+            break
+    return records
+
+
+def _prepare_run_config(
+    config: dict[str, Any] | str | Path,
+    *,
+    custom_shapes: Sequence[str | Path] | None = None,
+    log_level: str | None = None,
+) -> ShapeForgeConfig:
+    """Load custom shapes, parse/validate config, and configure logging."""
+    base_dir = (
+        Path(config).parent.resolve()
+        if isinstance(config, (str, Path))
+        else None
+    )
+
+    if custom_shapes:
+        from .registry import ShapeRegistry
+
+        for cs in custom_shapes:
+            cs_path = Path(cs)
+            if not cs_path.is_absolute() and base_dir is not None:
+                cs_path = (base_dir / cs_path).resolve()
+            ShapeRegistry.load_file(cs_path)
+
+    config_dict = _load_dict(config)
+    cfg = ShapeForgeConfig.from_dict(config_dict, base_dir=base_dir)
+
+    effective_log_level = (log_level or cfg.metadata.log_level).upper()
+    logging.getLogger("shapeforge").setLevel(effective_log_level)
+    logger.setLevel(effective_log_level)
+    return cfg
+
+
+def generate_cell_2d_detailed(
+    config: dict[str, Any] | str | Path,
+    *,
+    custom_shapes: Sequence[str | Path] | None = None,
+    log_level: str | None = None,
+    profile: bool = False,
+    profile_output: str | Path | None = None,
+    profile_lines: int = 25,
+    profile_sort: str = "cumulative",
+    export_files: bool = True,
+    p_bar: bool = True,
+    progress_callback: Callable[[int, int, int, int, float, float], bool | None]
+    | None = None,
+    on_cell_complete: Callable[[CellGenerationRecord], None] | None = None,
+) -> list[CellGenerationRecord]:
+    """
+    Generate 2D unit cells and return full generation and solver records.
+
+    Parameters
+    ----------
+    config : dict or str or Path
+        Configuration dictionary or filesystem path to a YAML/JSON file.
+    custom_shapes : Sequence of (str or Path), optional
+        Additional paths to Python files defining custom shapes to register.
+    log_level : str, optional
+        Logging level override.
+    profile : bool, optional
+        Whether to profile execution with cProfile (default: False).
+    profile_output : str or Path, optional
+        Destination path for ``.prof`` output file.
+    profile_lines : int, optional
+        Number of bottleneck lines to show in profiling summary (default: 25).
+    profile_sort : {'cumulative', 'time', 'calls'}, optional
+        Sort metric for profiling diagnostics (default: ``'cumulative'``).
+    export_files : bool, optional
+        Whether to write output plots and serialized data files to disk (default: True).
+    p_bar : bool, optional
+        Whether to print solver iteration progress to stdout (default: True).
+    progress_callback : callable, optional
+        Per-iteration progress callback
+        ``(cell_index, num_cells, iteration, iter_max, f_value, d_inf_norm)``.
+    on_cell_complete : callable, optional
+        Callback invoked as soon as each cell in the batch completes.
+
+    Returns
+    -------
+    list of CellGenerationRecord
+        Detailed generation records for every generated unit cell.
+    """
+    cfg = _prepare_run_config(
+        config, custom_shapes=custom_shapes, log_level=log_level
+    )
+    logger.info("Starting the cell 2D generation...")
+
+    core_kwargs: dict[str, Any] = {
+        "export_files": export_files,
+        "p_bar": p_bar,
+        "progress_callback": progress_callback,
+        "on_cell_complete": on_cell_complete,
+    }
+
+    if profile:
+        from .profiler import Profiler
+
+        if profile_output is None:
+            profile_output = Path(cfg.export.output_dir) / "shapeforge.prof"
+
+        with Profiler(
+            output_path=profile_output,
+            top_n=profile_lines,
+            sort_by=profile_sort,
+            print_summary=True,
+        ):
+            return _generate_cell_2d_core(cfg, **core_kwargs)
+    return _generate_cell_2d_core(cfg, **core_kwargs)
 
 
 def generate_cell_2d(
@@ -273,45 +466,16 @@ def generate_cell_2d(
     >>> final_0.domain.area
     900.0
     """
-    base_dir = (
-        Path(config).parent.resolve()
-        if isinstance(config, (str, Path))
-        else None
+    records = generate_cell_2d_detailed(
+        config,
+        custom_shapes=custom_shapes,
+        log_level=log_level,
+        profile=profile,
+        profile_output=profile_output,
+        profile_lines=profile_lines,
+        profile_sort=profile_sort,
     )
-
-    if custom_shapes:
-        from .registry import ShapeRegistry
-
-        for cs in custom_shapes:
-            cs_path = Path(cs)
-            if not cs_path.is_absolute() and base_dir is not None:
-                cs_path = (base_dir / cs_path).resolve()
-            ShapeRegistry.load_file(cs_path)
-
-    config_dict = _load_dict(config)
-    cfg = ShapeForgeConfig.from_dict(config_dict, base_dir=base_dir)
-
-    effective_log_level = (log_level or cfg.metadata.log_level).upper()
-    logging.getLogger("shapeforge").setLevel(effective_log_level)
-    logger.setLevel(effective_log_level)
-
-    logger.info("Starting the cell 2D generation...")
-
-    if profile:
-        from .profiler import Profiler
-
-        if profile_output is None:
-            profile_output = Path(cfg.export.output_dir) / "shapeforge.prof"
-
-        with Profiler(
-            output_path=profile_output,
-            top_n=profile_lines,
-            sort_by=profile_sort,
-            print_summary=True,
-        ):
-            return _generate_cell_2d_core(cfg)
-    else:
-        return _generate_cell_2d_core(cfg)
+    return [(r.initial_cell, r.final_cell) for r in records]
 
 
 def build_parser() -> argparse.ArgumentParser:

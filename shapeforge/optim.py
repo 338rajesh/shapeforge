@@ -17,6 +17,7 @@ Available Algorithms
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -239,6 +240,7 @@ def nmspg(
     sigma2: float = 0.9,
     ls_iter_max: int = 20,
     p_bar: bool | None = None,
+    callback: Callable[[int, float, float], bool | None] | None = None,
 ) -> OptimisationResult:
     r"""
     Non-monotone Spectral Projected Gradient (NM-SPG) algorithm.
@@ -291,6 +293,10 @@ def nmspg(
     p_bar : bool or None, optional
         Whether to print per-iteration progress logs to standard output.
         If None, logging is suppressed.
+    callback : callable, optional
+        Optional progress callback invoked at each iteration with
+        ``(iteration, f_value, d_inf_norm)``. Returning ``False`` cancels the
+        optimization cleanly.
 
     Returns
     -------
@@ -382,6 +388,13 @@ def nmspg(
                 f"[g_norm: {g_norm_history[-1]:.4g}]",
                 end="",
             )
+
+        if callback is not None:
+            should_continue = callback(k + 1, float(f_k), float(d_inf_norm_k))
+            if should_continue is False:
+                status = "failure"
+                failure_message = f"Optimisation cancelled at iteration {k + 1}."
+                break
 
         d_k = get_d_k(x_k, g_k, ssl_k)
         f_max = max(f_memory)
