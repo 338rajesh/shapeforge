@@ -5,21 +5,26 @@ Trame Vuetify 3 Web Application for ShapeForge.
 Provides the interactive browser-based UI with three coordinated views:
 
 1. **Home**: Concise feature guide (Generation, Visualisation, Export),
-   registered shape inventory, documentation links, and one-click presets.
+   registered 2D & 3D shape inventory, documentation links, and one-click presets.
 2. **Generate Studio**: YAML configuration editor (with upload/download and live
    validation), custom shape Python source support, fast initial previews,
-   asynchronous NM-SPG optimization with live progress & cancellation,
-   multi-cell inspection, and single/batch exports.
+   asynchronous 2D/3D NM-SPG optimization with live progress & cancellation,
+   multi-cell inspection, interactive 3D PyVista rendering (including 2D-to-3D
+   extrusion), and single/batch exports (including VTK/VTU/STL meshes).
 3. **Cell Inspector**: Standalone loader/visualizer/exporter for previously
-   saved cell artifacts (``.json``, ``.yaml``, ``.pkl``, ``.npz``).
+   saved cell artifacts (``.json``, ``.yaml``, ``.pkl``, ``.npz``) with 2D→3D
+   extrusion and mesh re-export.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import socket
 import threading
 import time
+from collections.abc import Sequence
 from typing import Any
 
 from trame.app import TrameApp, get_server
@@ -38,6 +43,7 @@ from .backend import (
     export_batch_zip_bytes,
     export_cell_bytes,
     load_cell_from_bytes,
+    populate_3d_plotter,
     preview_initial_cells,
     render_cell_png_bytes,
     render_convergence_png_bytes,
@@ -45,7 +51,21 @@ from .backend import (
     validate_yaml_text,
 )
 from .presets import DOCS_URL, PRESETS, REPO_URL
-from .viewport import build_2d_viewport, build_3d_viewport_placeholder
+from .viewport import (
+    build_2d_viewport,
+    build_3d_viewport,
+)
+
+
+def _create_pyvista_plotter() -> Any | None:
+    """Create an off-screen PyVista plotter if PyVista is installed."""
+    try:
+        import pyvista as pv
+
+        pv.OFF_SCREEN = True
+        return pv.Plotter(off_screen=True)
+    except ModuleNotFoundError:
+        return None
 
 
 def _unwrap_client_file(value: Any) -> ClientFile | None:
@@ -77,6 +97,10 @@ class ShapeForgeApp(TrameApp):
         self._inspector_cell: Cell | None = None
         self._cancel_event = threading.Event()
         self._last_ui_refresh = 0.0
+        self._studio_plotter = _create_pyvista_plotter()
+        self._inspector_plotter = _create_pyvista_plotter()
+        self._studio_3d_view: dict[str, Any] | None = None
+        self._inspector_3d_view: dict[str, Any] | None = None
 
         self._init_state()
         self._validate_current_config()
@@ -95,7 +119,8 @@ class ShapeForgeApp(TrameApp):
                 "dimension_mode": "2D",
                 "docs_url": DOCS_URL,
                 "repo_url": REPO_URL,
-                "available_shapes": sorted(ShapeRegistry.available_shapes()),
+                "available_shapes": sorted(ShapeRegistry.available_shapes(dim=2)),
+                "available_shapes_3d": sorted(ShapeRegistry.available_shapes(dim=3)),
                 # Generate Studio - config & custom shapes
                 "selected_preset": default_preset.id,
                 "preset_options": [
@@ -124,6 +149,13 @@ class ShapeForgeApp(TrameApp):
                 "studio_view_mode": "final",
                 "studio_periodic_tile": False,
                 "studio_contact_circles": False,
+                "studio_periodic_tile_3d": False,
+                "studio_domain_box_3d": True,
+                "studio_opacity_3d": 1.0,
+                "studio_extrude_thickness": 1.0,
+                "studio_is_extruded_2d": False,
+                "has_studio_3d": False,
+                "has_studio_result": False,
                 "studio_image_url": "",
                 "convergence_image_url": "",
                 "studio_metrics": {},
@@ -136,12 +168,18 @@ class ShapeForgeApp(TrameApp):
                 "inspector_error": "",
                 "inspector_periodic_tile": False,
                 "inspector_contact_circles": False,
+                "inspector_periodic_tile_3d": False,
+                "inspector_domain_box_3d": True,
+                "inspector_opacity_3d": 1.0,
+                "inspector_extrude_thickness": 1.0,
+                "inspector_is_extruded_2d": False,
                 "inspector_bg": "0",
                 "inspector_fg": "255",
                 "inspector_size": 512,
                 "inspector_image_url": "",
                 "inspector_metrics": {},
                 "has_inspector_cell": False,
+                "inspector_is_3d": False,
             }
         )
 
@@ -158,7 +196,10 @@ class ShapeForgeApp(TrameApp):
         self.state.config_valid = res.valid
         self.state.config_status_msg = res.message
         self.state.config_summary = res.summary
-        self.state.available_shapes = sorted(ShapeRegistry.available_shapes())
+        self.state.available_shapes = sorted(ShapeRegistry.available_shapes(dim=2))
+        self.state.available_shapes_3d = sorted(ShapeRegistry.available_shapes(dim=3))
+        if res.valid and "dimension" in res.summary:
+            self.state.dimension_mode = "3D" if res.summary["dimension"] == 3 else "2D"
 
     @change("yaml_text", "custom_shape_filename", "custom_shape_code")
     def _on_config_edited(self, **_kwargs: Any) -> None:
@@ -257,70 +298,139 @@ class ShapeForgeApp(TrameApp):
                 "dpi": 120,
             }
 
+    @staticmethod
+    def _parse_extrude_thickness(raw: Any, default: float = 1.0) -> float:
+        """Parse and validate a positive extrusion thickness value."""
+        val = float(raw)
+        if val <= 0.0:
+            raise ValueError("Extrusion thickness must be greater than zero.")
+        return val
+
+    @change("dimension_mode")
+    def _on_dimension_mode_changed(self, **_kwargs: Any) -> None:
+        if self._records or self._preview_cells:
+            self.refresh_studio_view()
+        if self._inspector_cell is not None:
+            self.refresh_inspector_view()
+
     def refresh_studio_view(self) -> None:
         """
         Re-render the active Generate Studio cell viewport, convergence plot, and metrics.
 
         Reads the currently selected cell from completed optimization records or
-        initial previews and updates reactive Trame state images and metrics.
+        initial previews and updates either the 2D image or 3D PyVista viewport
+        (including 2D-to-3D extrusion when ``dimension_mode == '3D'``).
         """
         idx = int(self.state.selected_cell_idx or 0)
         style = self._current_plot_style()
+
+        cell: Cell | None = None
+        initial_cell: Cell | None = None
+        rec: CellGenerationRecord | None = None
 
         if self._records:
             if idx >= len(self._records):
                 idx = 0
                 self.state.selected_cell_idx = 0
             rec = self._records[idx]
-            mode = self.state.studio_view_mode or "final"
-            png = render_cell_png_bytes(
-                rec.final_cell,
-                mode=mode,
-                initial_cell=rec.initial_cell,
-                periodic_tile=bool(self.state.studio_periodic_tile),
-                show_contact_circles=bool(self.state.studio_contact_circles),
-                **style,
-            )
-            self.state.studio_image_url = bytes_to_data_url(png)
-            conv_png = render_convergence_png_bytes(rec.optimisation_result)
-            self.state.convergence_image_url = bytes_to_data_url(conv_png)
-            self.state.studio_metrics = compute_cell_metrics(
-                rec.final_cell, rec
-            )
-            self.state.has_initial = True
-            self.state.has_records = True
-            return
-
-        if self._preview_cells:
+            cell = rec.final_cell
+            initial_cell = rec.initial_cell
+        elif self._preview_cells:
             if idx >= len(self._preview_cells):
                 idx = 0
                 self.state.selected_cell_idx = 0
             cell = self._preview_cells[idx]
+
+        if cell is None:
+            self.state.studio_image_url = ""
+            self.state.convergence_image_url = ""
+            self.state.studio_metrics = {}
+            self.state.has_initial = False
+            self.state.has_records = False
+            self.state.has_studio_3d = False
+            self.state.studio_is_extruded_2d = False
+            self.state.has_studio_result = False
+            return
+
+        use_3d_view = cell.dimension == 3 or self.state.dimension_mode == "3D"
+        if cell.dimension == 3 and self.state.dimension_mode != "3D":
+            self.state.dimension_mode = "3D"
+
+        if use_3d_view:
+            target_cell = (
+                initial_cell
+                if (self.state.studio_view_mode == "initial" and initial_cell is not None)
+                else cell
+            )
+            is_extruded = cell.dimension == 2
+            thickness: float | None = None
+            if is_extruded:
+                try:
+                    thickness = self._parse_extrude_thickness(
+                        self.state.studio_extrude_thickness
+                    )
+                    self.state.run_error = ""
+                except (TypeError, ValueError) as exc:
+                    self.state.run_error = f"Invalid extrusion thickness: {exc}"
+                    return
+
+            if self._studio_plotter is not None:
+                populate_3d_plotter(
+                    self._studio_plotter,
+                    target_cell,
+                    periodic_tile=bool(self.state.studio_periodic_tile_3d),
+                    show_domain_box=bool(self.state.studio_domain_box_3d),
+                    opacity=float(self.state.studio_opacity_3d or 1.0),
+                    background=style.get("background", 20),
+                    foreground=style.get("foreground", 235),
+                    extrude_thickness=thickness,
+                )
+                if self._studio_3d_view is not None:
+                    self._studio_3d_view["update"]()
+                    self._studio_3d_view["reset_camera"]()
+            self.state.studio_image_url = ""
+            self.state.studio_is_extruded_2d = is_extruded
+            self.state.has_studio_3d = True
+        else:
+            mode = (
+                self.state.studio_view_mode or "final"
+                if initial_cell is not None
+                else "final"
+            )
             png = render_cell_png_bytes(
                 cell,
-                mode="final",
+                mode=mode,
+                initial_cell=initial_cell,
                 periodic_tile=bool(self.state.studio_periodic_tile),
                 show_contact_circles=bool(self.state.studio_contact_circles),
                 **style,
             )
             self.state.studio_image_url = bytes_to_data_url(png)
+            self.state.studio_is_extruded_2d = False
+            self.state.has_studio_3d = False
+
+        if rec is not None:
+            conv_png = render_convergence_png_bytes(rec.optimisation_result)
+            self.state.convergence_image_url = bytes_to_data_url(conv_png)
+            self.state.studio_metrics = compute_cell_metrics(cell, rec)
+            self.state.has_initial = True
+            self.state.has_records = True
+        else:
             self.state.convergence_image_url = ""
             self.state.studio_metrics = compute_cell_metrics(cell)
             self.state.has_initial = False
             self.state.has_records = False
-            return
-
-        self.state.studio_image_url = ""
-        self.state.convergence_image_url = ""
-        self.state.studio_metrics = {}
-        self.state.has_initial = False
-        self.state.has_records = False
+        self.state.has_studio_result = True
 
     @change(
         "selected_cell_idx",
         "studio_view_mode",
         "studio_periodic_tile",
         "studio_contact_circles",
+        "studio_periodic_tile_3d",
+        "studio_domain_box_3d",
+        "studio_opacity_3d",
+        "studio_extrude_thickness",
     )
     def _on_studio_view_changed(self, **_kwargs: Any) -> None:
         self.refresh_studio_view()
@@ -366,7 +476,7 @@ class ShapeForgeApp(TrameApp):
 
     async def run_optimisation(self) -> None:
         """
-        Execute full 2D cell generation and NM-SPG relaxation asynchronously.
+        Execute full 2D or 3D cell generation and NM-SPG relaxation asynchronously.
 
         Runs the solver inside a worker thread via ``asyncio.to_thread`` while
         throttling iteration progress updates onto the Trame event loop, enabling
@@ -519,7 +629,7 @@ class ShapeForgeApp(TrameApp):
             Zero-based cell index within the active batch.
         fmt : str
             Target export extension (e.g. ``'png'``, ``'pdf'``, ``'json'``,
-            ``'yaml'``, ``'npz'``).
+            ``'yaml'``, ``'npz'``, ``'vtk'``, ``'vtu'``, ``'stl'``).
 
         Returns
         -------
@@ -540,8 +650,16 @@ class ShapeForgeApp(TrameApp):
 
         if cell is None:
             return b""
+        thickness: float | None = None
+        if cell.dimension == 2 and self.state.dimension_mode == "3D":
+            thickness = self._parse_extrude_thickness(
+                self.state.studio_extrude_thickness or 1.0
+            )
         data, _ = export_cell_bytes(
-            cell, fmt, plot_kwargs=self._current_plot_style()
+            cell,
+            fmt,
+            plot_kwargs=self._current_plot_style(),
+            extrude_thickness=thickness,
         )
         return data
 
@@ -582,7 +700,10 @@ class ShapeForgeApp(TrameApp):
             self.state.inspector_custom_code = cf.content.decode("utf-8")
             self.state.inspector_error = ""
             self.state.available_shapes = sorted(
-                ShapeRegistry.available_shapes()
+                ShapeRegistry.available_shapes(dim=2)
+            )
+            self.state.available_shapes_3d = sorted(
+                ShapeRegistry.available_shapes(dim=3)
             )
         except Exception as exc:
             self.state.inspector_error = (
@@ -643,23 +764,67 @@ class ShapeForgeApp(TrameApp):
         """
         Re-render the uploaded cell and summary metrics in Cell Inspector.
 
-        Applies the active styling options (background, foreground, pixel size,
-        2x2 periodic tiling, and contact-circle overlays).
+        Applies active 2D or 3D styling options (background, foreground,
+        pixel size, periodic tiling, opacity, extrusion thickness, and
+        contact-circle overlays).
         """
         if self._inspector_cell is None:
             self.state.inspector_image_url = ""
             self.state.inspector_metrics = {}
             self.state.has_inspector_cell = False
+            self.state.inspector_is_3d = False
+            self.state.inspector_is_extruded_2d = False
             return
 
-        png = render_cell_png_bytes(
-            self._inspector_cell,
-            mode="final",
-            periodic_tile=bool(self.state.inspector_periodic_tile),
-            show_contact_circles=bool(self.state.inspector_contact_circles),
-            **self._inspector_plot_kwargs(),
+        style = self._inspector_plot_kwargs()
+        if self._inspector_cell.dimension == 3 and self.state.dimension_mode != "3D":
+            self.state.dimension_mode = "3D"
+
+        use_3d_view = (
+            self._inspector_cell.dimension == 3 or self.state.dimension_mode == "3D"
         )
-        self.state.inspector_image_url = bytes_to_data_url(png)
+        if use_3d_view:
+            is_extruded = self._inspector_cell.dimension == 2
+            thickness: float | None = None
+            if is_extruded:
+                try:
+                    thickness = self._parse_extrude_thickness(
+                        self.state.inspector_extrude_thickness
+                    )
+                    self.state.inspector_error = ""
+                except (TypeError, ValueError) as exc:
+                    self.state.inspector_error = f"Invalid extrusion thickness: {exc}"
+                    return
+
+            self.state.inspector_is_3d = self._inspector_cell.dimension == 3
+            self.state.inspector_is_extruded_2d = is_extruded
+            if self._inspector_plotter is not None:
+                populate_3d_plotter(
+                    self._inspector_plotter,
+                    self._inspector_cell,
+                    periodic_tile=bool(self.state.inspector_periodic_tile_3d),
+                    show_domain_box=bool(self.state.inspector_domain_box_3d),
+                    opacity=float(self.state.inspector_opacity_3d or 1.0),
+                    background=style.get("background", 20),
+                    foreground=style.get("foreground", 235),
+                    extrude_thickness=thickness,
+                )
+                if self._inspector_3d_view is not None:
+                    self._inspector_3d_view["update"]()
+                    self._inspector_3d_view["reset_camera"]()
+            self.state.inspector_image_url = ""
+        else:
+            self.state.inspector_is_3d = False
+            self.state.inspector_is_extruded_2d = False
+            png = render_cell_png_bytes(
+                self._inspector_cell,
+                mode="final",
+                periodic_tile=bool(self.state.inspector_periodic_tile),
+                show_contact_circles=bool(self.state.inspector_contact_circles),
+                **style,
+            )
+            self.state.inspector_image_url = bytes_to_data_url(png)
+
         self.state.inspector_metrics = compute_cell_metrics(
             self._inspector_cell
         )
@@ -668,6 +833,10 @@ class ShapeForgeApp(TrameApp):
     @change(
         "inspector_periodic_tile",
         "inspector_contact_circles",
+        "inspector_periodic_tile_3d",
+        "inspector_domain_box_3d",
+        "inspector_opacity_3d",
+        "inspector_extrude_thickness",
         "inspector_bg",
         "inspector_fg",
         "inspector_size",
@@ -684,7 +853,7 @@ class ShapeForgeApp(TrameApp):
         ----------
         fmt : str
             Target export extension (e.g. ``'png'``, ``'pdf'``, ``'json'``,
-            ``'yaml'``, ``'npz'``).
+            ``'yaml'``, ``'npz'``, ``'vtk'``, ``'vtu'``, ``'stl'``).
 
         Returns
         -------
@@ -693,10 +862,16 @@ class ShapeForgeApp(TrameApp):
         """
         if self._inspector_cell is None:
             return b""
+        thickness: float | None = None
+        if self._inspector_cell.dimension == 2 and self.state.dimension_mode == "3D":
+            thickness = self._parse_extrude_thickness(
+                self.state.inspector_extrude_thickness or 1.0
+            )
         data, _ = export_cell_bytes(
             self._inspector_cell,
             fmt,
             plot_kwargs=self._inspector_plot_kwargs(),
+            extrude_thickness=thickness,
         )
         return data
 
@@ -837,24 +1012,24 @@ class ShapeForgeApp(TrameApp):
                     (
                         "mdi-scatter-plot",
                         "1. RVE / Cell Generation",
-                        "Load or write YAML configs with scipy.stats size distributions, "
-                        "custom Python shapes (@register_shape), periodicity, and NM-SPG relaxation.",
+                        "Load or write 2D/3D YAML configs with scipy.stats distributions, "
+                        "custom Python shapes (@register_shape), periodicity, and 5-DOF/6-DOF NM-SPG relaxation.",
                         "studio",
                         "Open Studio",
                     ),
                     (
                         "mdi-grid",
                         "2. RVE / Cell Visualisation",
-                        "Preview initial vs. optimised packings, inspect 2x2 periodic seam continuity, "
-                        "overlay contact-circle approximations, and track f / ||g|| convergence.",
+                        "Inspect initial vs. optimised 2D/3D packings, 2x2 / 2x2x2 periodic tiling, "
+                        "contact-circle overlays, convergence charts, and 2D-to-3D extrusion in PyVista.",
                         "inspector",
                         "Open Inspector",
                     ),
                     (
                         "mdi-export",
                         "3. RVE / Cell Export",
-                        "Download reproducible YAML configs, high-DPI PNG/PDF plots, JSON/YAML/NPZ "
-                        "cell geometry, or complete multi-cell ZIP archives.",
+                        "Download reproducible YAML configs, PNG/PDF plots, JSON/YAML/NPZ cell "
+                        "geometry, 3D VTK/VTU/STL meshes, or complete multi-cell ZIP archives.",
                         "studio",
                         "Try Exports",
                     ),
@@ -892,7 +1067,7 @@ class ShapeForgeApp(TrameApp):
             )
             with v3.VRow(classes="mb-6"):
                 for preset in PRESETS.values():
-                    with v3.VCol(cols="12", md="4"):
+                    with v3.VCol(cols="12", sm="6", lg="3"):
                         with v3.VCard(
                             variant="outlined",
                             classes="fill-height d-flex flex-column",
@@ -934,8 +1109,8 @@ class ShapeForgeApp(TrameApp):
                     classes="d-flex flex-wrap align-center ga-2"
                 ):
                     html.Span(
-                        "Registered 2D Shapes:",
-                        classes="text-subtitle-2 font-weight-bold mr-2",
+                        "2D Shapes:",
+                        classes="text-subtitle-2 font-weight-bold mr-1",
                     )
                     v3.VChip(
                         "{{ shape_name }}",
@@ -944,6 +1119,19 @@ class ShapeForgeApp(TrameApp):
                         size="small",
                         variant="outlined",
                         color="primary",
+                    )
+                    v3.VDivider(vertical=True, classes="mx-2")
+                    html.Span(
+                        "3D Shapes:",
+                        classes="text-subtitle-2 font-weight-bold mr-1",
+                    )
+                    v3.VChip(
+                        "{{ shape_name }}",
+                        v_for="shape_name in available_shapes_3d",
+                        key=("shape_name",),
+                        size="small",
+                        variant="outlined",
+                        color="secondary",
                     )
 
     def _build_studio_page(self) -> None:
@@ -1136,58 +1324,55 @@ class ShapeForgeApp(TrameApp):
 
                 # ---------------- RIGHT COLUMN: Multi-Cell Viewer & Export ----------------
                 with v3.VCol(cols="12", lg="7"):
-                    with html.Div(v_show="dimension_mode === '3D'"):
-                        build_3d_viewport_placeholder()
-
-                    with html.Div(v_show="dimension_mode === '2D'"):
-                        # Multi-cell selector bar
-                        with v3.VCard(
-                            v_if="cell_items.length > 0",
-                            variant="outlined",
-                            classes="mb-3",
+                    # Multi-cell selector bar
+                    with v3.VCard(
+                        v_if="cell_items.length > 0",
+                        variant="outlined",
+                        classes="mb-3",
+                    ):
+                        with v3.VCardText(
+                            classes="py-2 px-3 d-flex flex-wrap align-center ga-2"
                         ):
-                            with v3.VCardText(
-                                classes="py-2 px-3 d-flex flex-wrap align-center ga-2"
+                            html.Span(
+                                "Cells:",
+                                classes="text-caption font-weight-bold text-medium-emphasis mr-1",
+                            )
+                            with v3.VChipGroup(
+                                v_model=("selected_cell_idx", 0),
+                                mandatory=True,
+                                selected_class="text-primary",
                             ):
-                                html.Span(
-                                    "Cells:",
-                                    classes="text-caption font-weight-bold text-medium-emphasis mr-1",
+                                v3.VChip(
+                                    "{{ item.label }}",
+                                    v_for="item in cell_items",
+                                    key=("item.index",),
+                                    value=("item.index",),
+                                    size="small",
+                                    variant="outlined",
+                                    filter=True,
                                 )
-                                with v3.VChipGroup(
-                                    v_model=("selected_cell_idx", 0),
-                                    mandatory=True,
-                                    selected_class="text-primary",
-                                ):
-                                    v3.VChip(
-                                        "{{ item.label }}",
-                                        v_for="item in cell_items",
-                                        key=("item.index",),
-                                        value=("item.index",),
-                                        size="small",
-                                        variant="outlined",
-                                        filter=True,
-                                    )
 
-                        # Viewer tabs
-                        with v3.VTabs(
-                            v_model=("studio_subtab", "viewport"),
-                            density="compact",
-                            color="primary",
-                            classes="mb-2",
-                        ):
-                            v3.VTab("Cell View", value="viewport")
-                            v3.VTab(
-                                "Convergence",
-                                value="convergence",
-                                disabled=("!has_records",),
-                            )
-                            v3.VTab(
-                                "Metrics",
-                                value="metrics",
-                                disabled=("!studio_image_url",),
-                            )
+                    # Viewer tabs
+                    with v3.VTabs(
+                        v_model=("studio_subtab", "viewport"),
+                        density="compact",
+                        color="primary",
+                        classes="mb-2",
+                    ):
+                        v3.VTab("Cell View", value="viewport")
+                        v3.VTab(
+                            "Convergence",
+                            value="convergence",
+                            disabled=("!has_records",),
+                        )
+                        v3.VTab(
+                            "Metrics",
+                            value="metrics",
+                            disabled=("!has_studio_result",),
+                        )
 
-                        with html.Div(v_show="studio_subtab === 'viewport'"):
+                    with html.Div(v_show="studio_subtab === 'viewport'"):
+                        with html.Div(v_show="dimension_mode === '2D'"):
                             build_2d_viewport(
                                 image_state_key="studio_image_url",
                                 mode_state_key="studio_view_mode",
@@ -1196,66 +1381,47 @@ class ShapeForgeApp(TrameApp):
                                 circles_state_key="studio_contact_circles",
                                 on_render_refresh=self.refresh_studio_view,
                             )
-
-                        with html.Div(
-                            v_show="studio_subtab === 'convergence'"
-                        ):
-                            with v3.VCard(variant="outlined", classes="mb-3"):
-                                with v3.VCardText(
-                                    classes="d-flex align-center justify-center pa-4",
-                                    style="min-height: 440px; background-color: #f8fafc;",
-                                ):
-                                    html.Img(
-                                        v_if="convergence_image_url",
-                                        src=("convergence_image_url",),
-                                        style="max-width: 100%; max-height: 500px; object-fit: contain;",
-                                    )
-
-                        with html.Div(v_show="studio_subtab === 'metrics'"):
-                            self._build_metrics_card(
-                                metrics_key="studio_metrics",
-                                has_solver_key="has_records",
+                        with html.Div(v_show="dimension_mode === '3D'"):
+                            self._studio_3d_view = build_3d_viewport(
+                                plotter=self._studio_plotter,
+                                mode_state_key="studio_view_mode",
+                                has_initial_key="has_initial",
+                                tile_state_key="studio_periodic_tile_3d",
+                                box_state_key="studio_domain_box_3d",
+                                opacity_state_key="studio_opacity_3d",
+                                has_scene_key="has_studio_3d",
+                                extrude_thickness_key="studio_extrude_thickness",
+                                is_extruded_key="studio_is_extruded_2d",
+                                on_render_refresh=self.refresh_studio_view,
                             )
 
-                        # Export bar
-                        with v3.VCard(variant="outlined"):
+                    with html.Div(v_show="studio_subtab === 'convergence'"):
+                        with v3.VCard(variant="outlined", classes="mb-3"):
                             with v3.VCardText(
-                                classes="py-2 px-3 d-flex flex-wrap align-center ga-2"
+                                classes="d-flex align-center justify-center pa-4",
+                                style="min-height: 440px; background-color: #f8fafc;",
                             ):
-                                html.Span(
-                                    "Export Selected Cell:",
-                                    classes="text-subtitle-2 font-weight-bold mr-2",
+                                html.Img(
+                                    v_if="convergence_image_url",
+                                    src=("convergence_image_url",),
+                                    style="max-width: 100%; max-height: 500px; object-fit: contain;",
                                 )
-                                for label, fmt, mime in [
-                                    ("PNG", "png", "image/png"),
-                                    ("PDF", "pdf", "application/pdf"),
-                                    ("JSON", "json", "application/json"),
-                                    ("YAML", "yaml", "text/yaml"),
-                                    ("NPZ", "npz", "application/octet-stream"),
-                                ]:
-                                    v3.VBtn(
-                                        label,
-                                        size="small",
-                                        variant="tonal",
-                                        disabled=("!studio_image_url",),
-                                        click=(
-                                            f"utils.download('cell_' + selected_cell_idx + '.{fmt}', "
-                                            f"trigger('export_studio_cell', [selected_cell_idx, '{fmt}']), '{mime}')"
-                                        ),
-                                    )
-                                v3.VSpacer()
-                                v3.VBtn(
-                                    "Download All (.zip)",
-                                    size="small",
-                                    color="primary",
-                                    variant="flat",
-                                    prepend_icon="mdi-folder-zip-outline",
-                                    disabled=("!has_records",),
-                                    click=(
-                                        "utils.download('shapeforge_batch.zip', "
-                                        "trigger('export_studio_zip', []), 'application/zip')"
-                                    ),
-                                )
+
+                    with html.Div(v_show="studio_subtab === 'metrics'"):
+                        self._build_metrics_card(
+                            metrics_key="studio_metrics",
+                            has_solver_key="has_records",
+                        )
+
+                    self._build_export_bar(
+                        title="Export Selected Cell:",
+                        disabled_expr="!has_studio_result",
+                        trigger_name="export_studio_cell",
+                        filename_prefix_js="'cell_' + selected_cell_idx",
+                        pass_index=True,
+                        is_3d_expr="dimension_mode === '3D'",
+                        show_zip=True,
+                    )
 
     def _build_inspector_page(self) -> None:
         with v3.VContainer(
@@ -1345,9 +1511,6 @@ class ShapeForgeApp(TrameApp):
                     )
 
                 with v3.VCol(cols="12", lg="8"):
-                    with html.Div(v_show="dimension_mode === '3D'"):
-                        build_3d_viewport_placeholder()
-
                     with html.Div(v_show="dimension_mode === '2D'"):
                         build_2d_viewport(
                             image_state_key="inspector_image_url",
@@ -1356,31 +1519,100 @@ class ShapeForgeApp(TrameApp):
                             empty_message="Upload a saved .json, .yaml, .pkl, or .npz cell file on the left to inspect and re-export it.",
                             on_render_refresh=self.refresh_inspector_view,
                         )
-                        with v3.VCard(variant="outlined"):
-                            with v3.VCardText(
-                                classes="py-2 px-3 d-flex flex-wrap align-center ga-2"
-                            ):
-                                html.Span(
-                                    "Re-Export Loaded Cell:",
-                                    classes="text-subtitle-2 font-weight-bold mr-2",
-                                )
-                                for label, fmt, mime in [
-                                    ("PNG", "png", "image/png"),
-                                    ("PDF", "pdf", "application/pdf"),
-                                    ("JSON", "json", "application/json"),
-                                    ("YAML", "yaml", "text/yaml"),
-                                    ("NPZ", "npz", "application/octet-stream"),
-                                ]:
-                                    v3.VBtn(
-                                        label,
-                                        size="small",
-                                        variant="tonal",
-                                        disabled=("!has_inspector_cell",),
-                                        click=(
-                                            f"utils.download('inspected_cell.{fmt}', "
-                                            f"trigger('export_inspector_cell', ['{fmt}']), '{mime}')"
-                                        ),
-                                    )
+
+                    with html.Div(v_show="dimension_mode === '3D'"):
+                        self._inspector_3d_view = build_3d_viewport(
+                            plotter=self._inspector_plotter,
+                            tile_state_key="inspector_periodic_tile_3d",
+                            box_state_key="inspector_domain_box_3d",
+                            opacity_state_key="inspector_opacity_3d",
+                            has_scene_key="has_inspector_cell",
+                            extrude_thickness_key="inspector_extrude_thickness",
+                            is_extruded_key="inspector_is_extruded_2d",
+                            on_render_refresh=self.refresh_inspector_view,
+                        )
+
+                    self._build_export_bar(
+                        title="Re-Export Loaded Cell:",
+                        disabled_expr="!has_inspector_cell",
+                        trigger_name="export_inspector_cell",
+                        filename_prefix_js="'inspected_cell'",
+                        pass_index=False,
+                        is_3d_expr="inspector_is_3d || inspector_is_extruded_2d",
+                        show_zip=False,
+                    )
+
+    def _build_export_bar(
+        self,
+        *,
+        title: str,
+        disabled_expr: str,
+        trigger_name: str,
+        filename_prefix_js: str,
+        pass_index: bool,
+        is_3d_expr: str,
+        show_zip: bool,
+    ) -> None:
+        with v3.VCard(variant="outlined"):
+            with v3.VCardText(
+                classes="py-2 px-3 d-flex flex-wrap align-center ga-2"
+            ):
+                html.Span(title, classes="text-subtitle-2 font-weight-bold mr-2")
+                base_formats = [
+                    ("PNG", "png", "image/png"),
+                    ("PDF", "pdf", "application/pdf"),
+                    ("JSON", "json", "application/json"),
+                    ("YAML", "yaml", "text/yaml"),
+                    ("NPZ", "npz", "application/octet-stream"),
+                ]
+                for label, fmt, mime in base_formats:
+                    args_js = (
+                        f"[selected_cell_idx, '{fmt}']"
+                        if pass_index
+                        else f"['{fmt}']"
+                    )
+                    v3.VBtn(
+                        label,
+                        size="small",
+                        variant="tonal",
+                        disabled=(disabled_expr,),
+                        click=(
+                            f"utils.download({filename_prefix_js} + '.{fmt}', "
+                            f"trigger('{trigger_name}', {args_js}), '{mime}')"
+                        ),
+                    )
+                for label, fmt in [("VTK", "vtk"), ("VTU", "vtu"), ("STL", "stl")]:
+                    args_js = (
+                        f"[selected_cell_idx, '{fmt}']"
+                        if pass_index
+                        else f"['{fmt}']"
+                    )
+                    v3.VBtn(
+                        label,
+                        v_if=is_3d_expr,
+                        size="small",
+                        variant="tonal",
+                        color="secondary",
+                        disabled=(disabled_expr,),
+                        click=(
+                            f"utils.download({filename_prefix_js} + '.{fmt}', "
+                            f"trigger('{trigger_name}', {args_js}), 'application/octet-stream')"
+                        ),
+                    )
+                if show_zip:
+                    v3.VSpacer()
+                    v3.VBtn(
+                        "Download All (.zip)",
+                        size="small",
+                        color="primary",
+                        variant="flat",
+                        prepend_icon="mdi-folder-zip-outline",
+                        disabled=("!has_records",),
+                        click=(
+                            "utils.download('shapeforge_batch.zip', "
+                            "trigger('export_studio_zip', []), 'application/zip')"
+                        ),
+                    )
 
     def _build_metrics_card(
         self, *, metrics_key: str, has_solver_key: str
@@ -1395,7 +1627,7 @@ class ShapeForgeApp(TrameApp):
                     with html.Tbody():
                         rows = [
                             ("Domain Bounds", f"{metrics_key}.bounds"),
-                            ("Domain Area", f"{metrics_key}.domain_area"),
+                            ("Domain Area / Volume", f"{metrics_key}.domain_area"),
                             (
                                 "Total Inclusions",
                                 f"{metrics_key}.total_inclusions",
@@ -1474,9 +1706,77 @@ def create_app(server: Any = None) -> ShapeForgeApp:
     return ShapeForgeApp(server=server)
 
 
+def _is_port_available(host: str, port: int) -> bool:
+    """Return True if binding ``(host, port)`` with TCP succeeds."""
+    bind_host = "0.0.0.0" if host in ("", "0.0.0.0") else host
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((bind_host, port))
+            return True
+        except OSError:
+            return False
+
+
+def _find_available_port(
+    host: str = "localhost",
+    start_port: int = 8080,
+    max_attempts: int = 25,
+) -> int:
+    """Find the first free TCP port starting from ``start_port``."""
+    for offset in range(max_attempts):
+        candidate = start_port + offset
+        if candidate > 65535:
+            break
+        if _is_port_available(host, candidate):
+            return candidate
+
+    bind_host = "0.0.0.0" if host in ("", "0.0.0.0") else host
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.bind((bind_host, 0))
+        return int(sock.getsockname()[1])
+
+
+def _resolve_listen_port(
+    server: Any,
+    *,
+    port: int | None = None,
+    host: str | None = None,
+    argv: Sequence[str] | None = None,
+) -> int:
+    """
+    Resolve an available TCP port for ``server.start`` without port-in-use crashes.
+
+    Honors explicit ``port`` kwargs or ``--port`` / ``-p`` CLI arguments when the
+    port is free (or ``0``), and falls back to the next open port if busy.
+    """
+    options, _ = server.cli.parse_known_args(args=list(argv) if argv is not None else None)
+    eff_host = host or (
+        os.environ.get("TRAME_DEFAULT_HOST", "localhost")
+        if getattr(options, "host", "localhost") == "localhost"
+        else options.host
+    )
+    requested = int(port) if port is not None else int(getattr(options, "port", 8080))
+    if requested == 0:
+        return 0
+    if _is_port_available(eff_host, requested):
+        return requested
+    fallback = _find_available_port(eff_host, requested + 1)
+    print(
+        f"[shapeforge-ui] Port {requested} is already in use; "
+        f"using available port {fallback} instead."
+    )
+    return fallback
+
+
 def main(**kwargs: Any) -> None:
     """
     CLI entry point for launching the ``shapeforge-ui`` web application.
+
+    Automatically resolves a free port when the default or requested port is
+    already occupied, prints lifecycle guidance, and delegates to ``server.start``.
 
     Parameters
     ----------
@@ -1485,4 +1785,14 @@ def main(**kwargs: Any) -> None:
         standard Trame CLI flags such as ``--port``, ``--host``, and ``--server``).
     """
     app = create_app()
-    app.server.start(**kwargs)
+    start_kwargs = dict(kwargs)
+    if "port" not in start_kwargs or start_kwargs["port"] is not None:
+        resolved_port = _resolve_listen_port(
+            app.server,
+            port=start_kwargs.get("port"),
+            host=start_kwargs.get("host"),
+        )
+        if resolved_port != 0 or "port" in start_kwargs:
+            start_kwargs["port"] = resolved_port
+    print("Starting ShapeForge Studio (keep this terminal open, press Ctrl+C to stop)...")
+    app.server.start(**start_kwargs)
