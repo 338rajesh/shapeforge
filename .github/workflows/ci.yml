@@ -21,24 +21,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup headless display (Xvfb on Linux, Mesa3D on Windows)
+        uses: pyvista/setup-headless-display-action@v3
+
       - name: Install the latest version of uv
         uses: astral-sh/setup-uv@v6
         with:
           version: "latest"
           enable-cache: true
 
-      - name: Install Linux OpenGL and Xvfb dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgl1 libxrender1 xvfb
-
       - name: Install package, dev, and UI dependencies
         run: uv sync --group dev --extra ui
 
-      - name: Run full test suite (Linux with Xvfb)
+      - name: Run full test suite with coverage (Linux)
         if: runner.os == 'Linux'
-        run: xvfb-run -a uv run --no-sync pytest --cov=shapeforge --cov-report=xml
+        run: uv run --no-sync pytest --cov=shapeforge --cov-report=xml
 
       - name: Run full test suite (macOS and Windows)
         if: runner.os != 'Linux'
@@ -62,17 +59,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup headless display (Xvfb on Linux, Mesa3D on Windows)
+        uses: pyvista/setup-headless-display-action@v3
+
       - name: Install the latest version of uv
         uses: astral-sh/setup-uv@v6
         with:
           version: "latest"
           enable-cache: true
-
-      - name: Install Linux OpenGL dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgl1 libxrender1
 
       - name: Test install, launch, upgrade, and uninstall (Linux and macOS)
         if: runner.os != 'Windows'

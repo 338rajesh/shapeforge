@@ -134,11 +134,13 @@ $LauncherBat = Join-Path $InstallDir "Launch-ShapeForge-UI.bat"
 setlocal
 set "SCRIPT_DIR=%~dp0"
 "%SCRIPT_DIR%.venv\Scripts\shapeforge-ui.exe" %*
-if errorlevel 1 (
+set "RC=%ERRORLEVEL%"
+if %RC% neq 0 (
     echo.
-    echo ShapeForge UI exited with an error.
-    pause
+    echo ShapeForge UI exited with an error ^(code %RC%^).
+    if "%~1"=="" pause
 )
+exit /b %RC%
 "@ | Set-Content -Encoding ASCII $LauncherBat
 
 $CliBat = Join-Path $InstallDir "shapeforge.bat"

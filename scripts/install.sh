@@ -227,13 +227,13 @@ if [[ ! -d "${VENV_DIR}" || "${UPGRADE}" -eq 0 ]]; then
 fi
 
 VENV_PY="${VENV_DIR}/bin/python"
-INSTALL_FLAGS=()
-if [[ "${UPGRADE}" -eq 1 ]]; then
-    INSTALL_FLAGS+=(--upgrade)
-fi
 
 log_info "Installing ShapeForge + Web UI dependencies (this may download ~300-500 MB on first run)..."
-"${UV_BIN}" pip install --python "${VENV_PY}" "${INSTALL_FLAGS[@]}" "${PACKAGE_SPEC}"
+if [[ "${UPGRADE}" -eq 1 ]]; then
+    "${UV_BIN}" pip install --python "${VENV_PY}" --upgrade "${PACKAGE_SPEC}"
+else
+    "${UV_BIN}" pip install --python "${VENV_PY}" "${PACKAGE_SPEC}"
+fi
 
 # Write marker & launcher scripts
 cat > "${INSTALL_DIR}/.shapeforge-install" <<EOF
