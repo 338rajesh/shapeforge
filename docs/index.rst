@@ -30,6 +30,8 @@ Key Features
   Deterministic ``cProfile`` context manager producing terminal hotspot reports and ``.prof`` files compatible with SnakeViz, Tuna, and VS Code.
 * **Multi-Format Serialization**:
   Export microstructures to PNG, JPEG, PDF, JSON, YAML, Pickle, and NumPy NPZ arrays.
+* **Interactive Web Studio (``shapeforge-ui``)**:
+  Optional Trame + Vuetify 3 browser workspace featuring one-click presets, live YAML validation, custom shape code loading, non-blocking NM-SPG runs with cancellation, multi-cell & 2x2 periodic visualization, standalone Cell Inspector, and batch ZIP export (designed to plug in 3D PyVista viewports).
 
 Installation
 ============
@@ -52,6 +54,12 @@ Install the latest release from PyPI:
 
    pip install shapeforge
 
+To include the optional interactive Trame web interface (``shapeforge-ui``):
+
+.. code-block:: bash
+
+   pip install "shapeforge[ui]"
+
 Installing from Source
 ----------------------
 
@@ -62,6 +70,8 @@ To install the latest development version directly from GitHub:
    git clone https://github.com/338rajesh/shapeforge.git
    cd shapeforge
    pip install .
+   # Or with the interactive web UI extra:
+   pip install ".[ui]"
 
 Quickstart
 ==========
@@ -158,6 +168,28 @@ You can also generate and manipulate unit cells interactively in Python or Jupyt
 
    # Render and save plot
    final_cell.plot("my_cell.png", size=(512, 512), background=0, foreground=255)
+
+4. Interactive Web UI (``shapeforge-ui``)
+-----------------------------------------
+
+If installed with the ``ui`` extra (``pip install "shapeforge[ui]"``), launch the
+browser-based Trame studio directly from your terminal:
+
+.. code-block:: bash
+
+   shapeforge-ui
+
+Or start headless on a specific port without auto-opening a browser tab:
+
+.. code-block:: bash
+
+   shapeforge-ui --server --port 8080
+
+The web UI provides three coordinated views:
+
+* **Home**: Quick-start workflow overview, documentation links, registered shape inventory, and one-click presets.
+* **Generate Studio**: YAML upload/download/editor with live schema validation, optional custom shape ``.py`` editor, fast initial previews, asynchronous NM-SPG optimization with live progress and cancellation, multi-cell selector chips, 2x2 periodic seam tiling, contact-circle overlays, convergence charts, and single/ZIP exports.
+* **Cell Inspector**: Standalone loader for saved ``.json``, ``.yaml``, ``.pkl``, and ``.npz`` cell files with customizable styling and multi-format re-export.
 
 Documentation Contents
 ======================

@@ -304,7 +304,22 @@ def _array_to_png_bytes(arr: np.ndarray, dpi: int = 120) -> bytes:
 
 
 def bytes_to_data_url(data: bytes, mime_type: str = "image/png") -> str:
-    """Encode binary bytes into a base64 ``data:`` URL suitable for ``<img>`` tags."""
+    """
+    Encode binary image or payload bytes into a base64 ``data:`` URL.
+
+    Parameters
+    ----------
+    data : bytes
+        Raw binary payload to encode.
+    mime_type : str, optional
+        MIME type embedded in the data URL header (default: ``'image/png'``).
+
+    Returns
+    -------
+    str
+        Base64-encoded ``data:<mime_type>;base64,...`` URI suitable for HTML
+        ``<img>`` tags.
+    """
     encoded = base64.b64encode(data).decode("ascii")
     return f"data:{mime_type};base64,{encoded}"
 

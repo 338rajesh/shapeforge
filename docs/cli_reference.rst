@@ -148,3 +148,29 @@ Exit Codes
 * ``1``: Runtime error, configuration validation failure, or unhandled exception.
 * ``2``: Invalid command-line arguments or missing required parameters.
 
+Interactive Web UI (``shapeforge-ui``)
+======================================
+
+When installed with the optional UI extra (``pip install "shapeforge[ui]"``),
+ShapeForge also provides the ``shapeforge-ui`` command to launch the Trame + Vuetify 3
+browser interface:
+
+.. code-block:: bash
+
+   shapeforge-ui [--server] [--host HOST] [-p PORT] [--help]
+
+Common Options
+--------------
+
+``--server``
+    Start the web server without automatically opening a browser window.
+
+``-p PORT, --port PORT``
+    TCP port for the web server (default: ``8080``).
+
+``--host HOST``
+    Network interface to bind to (default: ``0.0.0.0``).
+
+``-h, --help``
+    Display all Trame server and WebSocket configuration options.
+

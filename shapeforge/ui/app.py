@@ -99,13 +99,13 @@ class ShapeForgeApp(TrameApp):
                 # Generate Studio - config & custom shapes
                 "selected_preset": default_preset.id,
                 "preset_options": [
-                    {"title": p.title, "value": p.id}
-                    for p in PRESETS.values()
+                    {"title": p.title, "value": p.id} for p in PRESETS.values()
                 ],
                 "yaml_text": default_preset.yaml_text,
                 "yaml_download_name": "config.yaml",
                 "yaml_upload": None,
-                "custom_shape_filename": default_preset.custom_shape_filename or "",
+                "custom_shape_filename": default_preset.custom_shape_filename
+                or "",
                 "custom_shape_code": default_preset.custom_shape_code or "",
                 "custom_shape_upload": None,
                 "config_valid": True,
@@ -164,8 +164,20 @@ class ShapeForgeApp(TrameApp):
     def _on_config_edited(self, **_kwargs: Any) -> None:
         self._validate_current_config()
 
-    def load_preset(self, preset_id: str, *, go_to_studio: bool = False) -> None:
-        """Load a built-in YAML + optional custom shape preset into Generate Studio."""
+    def load_preset(
+        self, preset_id: str, *, go_to_studio: bool = False
+    ) -> None:
+        """
+        Load a built-in YAML and optional custom-shape preset into Generate Studio.
+
+        Parameters
+        ----------
+        preset_id : str
+            Identifier key in :data:`~shapeforge.ui.presets.PRESETS`.
+        go_to_studio : bool, optional
+            If True, switches the active navigation tab to ``'studio'``
+            (default: False).
+        """
         preset = PRESETS.get(preset_id)
         if preset is None:
             return
@@ -201,7 +213,9 @@ class ShapeForgeApp(TrameApp):
             self.state.yaml_upload = None
 
     @change("custom_shape_upload")
-    def _on_custom_shape_uploaded(self, custom_shape_upload: Any, **_kwargs: Any) -> None:
+    def _on_custom_shape_uploaded(
+        self, custom_shape_upload: Any, **_kwargs: Any
+    ) -> None:
         cf = _unwrap_client_file(custom_shape_upload)
         if cf is None:
             return
@@ -210,7 +224,9 @@ class ShapeForgeApp(TrameApp):
             self.state.custom_shape_code = cf.content.decode("utf-8")
             self.state.run_error = ""
         except Exception as exc:
-            self.state.run_error = f"Failed to read uploaded Python file: {exc}"
+            self.state.run_error = (
+                f"Failed to read uploaded Python file: {exc}"
+            )
         finally:
             self.state.custom_shape_upload = None
 
@@ -234,10 +250,20 @@ class ShapeForgeApp(TrameApp):
             }
         except Exception:
             _ = summary
-            return {"background": 0, "foreground": 255, "size": (512, 512), "dpi": 120}
+            return {
+                "background": 0,
+                "foreground": 255,
+                "size": (512, 512),
+                "dpi": 120,
+            }
 
     def refresh_studio_view(self) -> None:
-        """Render the currently selected cell and convergence diagnostics."""
+        """
+        Re-render the active Generate Studio cell viewport, convergence plot, and metrics.
+
+        Reads the currently selected cell from completed optimization records or
+        initial previews and updates reactive Trame state images and metrics.
+        """
         idx = int(self.state.selected_cell_idx or 0)
         style = self._current_plot_style()
 
@@ -258,7 +284,9 @@ class ShapeForgeApp(TrameApp):
             self.state.studio_image_url = bytes_to_data_url(png)
             conv_png = render_convergence_png_bytes(rec.optimisation_result)
             self.state.convergence_image_url = bytes_to_data_url(conv_png)
-            self.state.studio_metrics = compute_cell_metrics(rec.final_cell, rec)
+            self.state.studio_metrics = compute_cell_metrics(
+                rec.final_cell, rec
+            )
             self.state.has_initial = True
             self.state.has_records = True
             return
@@ -298,7 +326,13 @@ class ShapeForgeApp(TrameApp):
         self.refresh_studio_view()
 
     def preview_initial(self) -> None:
-        """Generate a fast unrelaxed initial packing preview."""
+        """
+        Generate a fast, unrelaxed initial packing preview in memory.
+
+        Samples inclusion positions and sizes according to the current YAML
+        configuration without running NM-SPG optimization, updating the
+        multi-cell selector and viewport immediately.
+        """
         if self.state.is_running:
             return
         self.state.run_error = ""
@@ -325,11 +359,20 @@ class ShapeForgeApp(TrameApp):
             for i in range(len(cells))
         ]
         self.state.progress_pct = 0.0
-        self.state.progress_text = f"Initial preview ready ({len(cells)} cell(s))"
+        self.state.progress_text = (
+            f"Initial preview ready ({len(cells)} cell(s))"
+        )
         self.refresh_studio_view()
 
     async def run_optimisation(self) -> None:
-        """Execute full cell generation & NM-SPG relaxation asynchronously."""
+        """
+        Execute full 2D cell generation and NM-SPG relaxation asynchronously.
+
+        Runs the solver inside a worker thread via ``asyncio.to_thread`` while
+        throttling iteration progress updates onto the Trame event loop, enabling
+        live progress tracking, progressive multi-cell rendering, and early
+        cancellation.
+        """
         if self.state.is_running:
             return
 
@@ -360,7 +403,9 @@ class ShapeForgeApp(TrameApp):
             f_val: float,
             d_norm: float,
         ) -> None:
-            pct = ((cell_idx + (it / max(it_max, 1))) / max(num_cells, 1)) * 100.0
+            pct = (
+                (cell_idx + (it / max(it_max, 1))) / max(num_cells, 1)
+            ) * 100.0
             self.state.progress_pct = min(99.0, round(pct, 1))
             self.state.progress_text = (
                 f"Cell {cell_idx + 1}/{num_cells} | "
@@ -449,7 +494,12 @@ class ShapeForgeApp(TrameApp):
             self.state.flush()
 
     def cancel_optimisation(self) -> None:
-        """Signal the running optimization thread to stop cleanly."""
+        """
+        Signal the running background optimization worker to stop cleanly.
+
+        Sets an internal threading event checked at the start of each NM-SPG
+        iteration; completed cells remain accessible in Generate Studio.
+        """
         if self.state.is_running:
             self._cancel_event.set()
             self.state.progress_text = "Cancelling after current iteration..."
@@ -460,7 +510,22 @@ class ShapeForgeApp(TrameApp):
 
     @trigger("export_studio_cell")
     def export_studio_cell(self, cell_idx: int, fmt: str) -> bytes:
-        """Return downloadable bytes for the selected studio cell in ``fmt``."""
+        """
+        Return downloadable bytes for the selected Generate Studio cell.
+
+        Parameters
+        ----------
+        cell_idx : int
+            Zero-based cell index within the active batch.
+        fmt : str
+            Target export extension (e.g. ``'png'``, ``'pdf'``, ``'json'``,
+            ``'yaml'``, ``'npz'``).
+
+        Returns
+        -------
+        bytes
+            Serialized file or rendered image payload (empty bytes if unavailable).
+        """
         idx = int(cell_idx)
         cell: Cell | None = None
         if self._records and 0 <= idx < len(self._records):
@@ -475,12 +540,21 @@ class ShapeForgeApp(TrameApp):
 
         if cell is None:
             return b""
-        data, _ = export_cell_bytes(cell, fmt, plot_kwargs=self._current_plot_style())
+        data, _ = export_cell_bytes(
+            cell, fmt, plot_kwargs=self._current_plot_style()
+        )
         return data
 
     @trigger("export_studio_zip")
     def export_studio_zip(self) -> bytes:
-        """Bundle config.yaml, all generated cells, and convergence plots as a ZIP."""
+        """
+        Package the active YAML config, all generated cells, and plots into a ZIP archive.
+
+        Returns
+        -------
+        bytes
+            ZIP archive payload (empty bytes if no optimization records exist).
+        """
         if not self._records:
             return b""
         return export_batch_zip_bytes(
@@ -502,12 +576,18 @@ class ShapeForgeApp(TrameApp):
         if cf is None:
             return
         try:
-            self.state.inspector_custom_filename = cf.name or "custom_shapes.py"
+            self.state.inspector_custom_filename = (
+                cf.name or "custom_shapes.py"
+            )
             self.state.inspector_custom_code = cf.content.decode("utf-8")
             self.state.inspector_error = ""
-            self.state.available_shapes = sorted(ShapeRegistry.available_shapes())
+            self.state.available_shapes = sorted(
+                ShapeRegistry.available_shapes()
+            )
         except Exception as exc:
-            self.state.inspector_error = f"Failed to read custom shape file: {exc}"
+            self.state.inspector_error = (
+                f"Failed to read custom shape file: {exc}"
+            )
         finally:
             self.state.inspector_custom_upload = None
 
@@ -560,7 +640,12 @@ class ShapeForgeApp(TrameApp):
         }
 
     def refresh_inspector_view(self) -> None:
-        """Re-render the uploaded cell in Cell Inspector."""
+        """
+        Re-render the uploaded cell and summary metrics in Cell Inspector.
+
+        Applies the active styling options (background, foreground, pixel size,
+        2x2 periodic tiling, and contact-circle overlays).
+        """
         if self._inspector_cell is None:
             self.state.inspector_image_url = ""
             self.state.inspector_metrics = {}
@@ -575,7 +660,9 @@ class ShapeForgeApp(TrameApp):
             **self._inspector_plot_kwargs(),
         )
         self.state.inspector_image_url = bytes_to_data_url(png)
-        self.state.inspector_metrics = compute_cell_metrics(self._inspector_cell)
+        self.state.inspector_metrics = compute_cell_metrics(
+            self._inspector_cell
+        )
         self.state.has_inspector_cell = True
 
     @change(
@@ -590,11 +677,26 @@ class ShapeForgeApp(TrameApp):
 
     @trigger("export_inspector_cell")
     def export_inspector_cell(self, fmt: str) -> bytes:
-        """Return downloadable bytes for the Cell Inspector cell in ``fmt``."""
+        """
+        Return downloadable bytes for the Cell Inspector cell in the requested format.
+
+        Parameters
+        ----------
+        fmt : str
+            Target export extension (e.g. ``'png'``, ``'pdf'``, ``'json'``,
+            ``'yaml'``, ``'npz'``).
+
+        Returns
+        -------
+        bytes
+            Serialized cell or rendered image bytes (empty bytes if no cell is loaded).
+        """
         if self._inspector_cell is None:
             return b""
         data, _ = export_cell_bytes(
-            self._inspector_cell, fmt, plot_kwargs=self._inspector_plot_kwargs()
+            self._inspector_cell,
+            fmt,
+            plot_kwargs=self._inspector_plot_kwargs(),
         )
         return data
 
@@ -634,7 +736,9 @@ class ShapeForgeApp(TrameApp):
                     color="primary",
                     classes="ml-4",
                 ):
-                    v3.VTab("Home", value="home", prepend_icon="mdi-home-outline")
+                    v3.VTab(
+                        "Home", value="home", prepend_icon="mdi-home-outline"
+                    )
                     v3.VTab(
                         "Generate Studio",
                         value="studio",
@@ -687,7 +791,9 @@ class ShapeForgeApp(TrameApp):
             classes="pa-0",
         ):
             # Hero header
-            with v3.VCard(variant="tonal", color="primary", classes="mb-6 pa-2"):
+            with v3.VCard(
+                variant="tonal", color="primary", classes="mb-6 pa-2"
+            ):
                 with v3.VCardText():
                     html.Div(
                         "ShapeForge Studio",
@@ -723,7 +829,9 @@ class ShapeForgeApp(TrameApp):
                             )
 
             # Core workflow feature cards
-            html.Div("Core Capabilities", classes="text-h6 font-weight-medium mb-3")
+            html.Div(
+                "Core Capabilities", classes="text-h6 font-weight-medium mb-3"
+            )
             with v3.VRow(classes="mb-6"):
                 features = [
                     (
@@ -757,10 +865,17 @@ class ShapeForgeApp(TrameApp):
                             variant="outlined",
                             classes="fill-height d-flex flex-column",
                         ):
-                            with v3.VCardTitle(classes="d-flex align-center ga-2"):
+                            with v3.VCardTitle(
+                                classes="d-flex align-center ga-2"
+                            ):
                                 v3.VIcon(icon, color="primary")
-                                html.Span(title, classes="text-subtitle-1 font-weight-bold")
-                            with v3.VCardText(classes="text-body-2 flex-grow-1"):
+                                html.Span(
+                                    title,
+                                    classes="text-subtitle-1 font-weight-bold",
+                                )
+                            with v3.VCardText(
+                                classes="text-body-2 flex-grow-1"
+                            ):
                                 html.Div(desc)
                             with v3.VCardActions():
                                 v3.VBtn(
@@ -771,7 +886,10 @@ class ShapeForgeApp(TrameApp):
                                 )
 
             # Quick-start presets
-            html.Div("Quick-Start Presets", classes="text-h6 font-weight-medium mb-3")
+            html.Div(
+                "Quick-Start Presets",
+                classes="text-h6 font-weight-medium mb-3",
+            )
             with v3.VRow(classes="mb-6"):
                 for preset in PRESETS.values():
                     with v3.VCol(cols="12", md="4"):
@@ -792,7 +910,9 @@ class ShapeForgeApp(TrameApp):
                                     color="secondary",
                                     variant="tonal",
                                 )
-                            with v3.VCardText(classes="text-body-2 flex-grow-1"):
+                            with v3.VCardText(
+                                classes="text-body-2 flex-grow-1"
+                            ):
                                 html.Div(preset.subtitle)
                             with v3.VCardActions():
                                 v3.VBtn(
@@ -801,12 +921,18 @@ class ShapeForgeApp(TrameApp):
                                     variant="tonal",
                                     size="small",
                                     prepend_icon="mdi-rocket-launch-outline",
-                                    click=(self.load_preset, f"['{preset.id}']", {"go_to_studio": True}),
+                                    click=(
+                                        self.load_preset,
+                                        f"['{preset.id}']",
+                                        {"go_to_studio": True},
+                                    ),
                                 )
 
             # Registered shape inventory & links
             with v3.VCard(variant="outlined"):
-                with v3.VCardText(classes="d-flex flex-wrap align-center ga-2"):
+                with v3.VCardText(
+                    classes="d-flex flex-wrap align-center ga-2"
+                ):
                     html.Span(
                         "Registered 2D Shapes:",
                         classes="text-subtitle-2 font-weight-bold mr-2",
@@ -821,13 +947,20 @@ class ShapeForgeApp(TrameApp):
                     )
 
     def _build_studio_page(self) -> None:
-        with v3.VContainer(v_show="active_page === 'studio'", fluid=True, classes="pa-0"):
+        with v3.VContainer(
+            v_show="active_page === 'studio'", fluid=True, classes="pa-0"
+        ):
             with v3.VRow():
                 # ---------------- LEFT COLUMN: YAML & Solver Controls ----------------
                 with v3.VCol(cols="12", lg="5"):
                     with v3.VCard(variant="outlined", classes="mb-3"):
-                        with v3.VCardTitle(classes="d-flex align-center justify-space-between"):
-                            html.Span("YAML Configuration", classes="text-subtitle-1 font-weight-bold")
+                        with v3.VCardTitle(
+                            classes="d-flex align-center justify-space-between"
+                        ):
+                            html.Span(
+                                "YAML Configuration",
+                                classes="text-subtitle-1 font-weight-bold",
+                            )
                             with html.Div(classes="d-flex ga-2"):
                                 v3.VBtn(
                                     "Download YAML",
@@ -838,7 +971,9 @@ class ShapeForgeApp(TrameApp):
                                 )
 
                         with v3.VCardText():
-                            with v3.VRow(dense=True, align="center", classes="mb-2"):
+                            with v3.VRow(
+                                dense=True, align="center", classes="mb-2"
+                            ):
                                 with v3.VCol(cols="12", sm="6"):
                                     v3.VSelect(
                                         v_model=("selected_preset",),
@@ -875,16 +1010,23 @@ class ShapeForgeApp(TrameApp):
                             )
 
                             # Custom shape optional module panel
-                            with v3.VExpansionPanels(classes="mt-3", variant="accordion"):
+                            with v3.VExpansionPanels(
+                                classes="mt-3", variant="accordion"
+                            ):
                                 with v3.VExpansionPanel():
                                     v3.VExpansionPanelTitle(
                                         "Custom Shapes (.py) — Optional"
                                     )
                                     with v3.VExpansionPanelText():
-                                        with v3.VRow(dense=True, classes="mb-2"):
+                                        with v3.VRow(
+                                            dense=True, classes="mb-2"
+                                        ):
                                             with v3.VCol(cols="6"):
                                                 v3.VTextField(
-                                                    v_model=("custom_shape_filename", ""),
+                                                    v_model=(
+                                                        "custom_shape_filename",
+                                                        "",
+                                                    ),
                                                     label="Filename (e.g. cshape.py)",
                                                     variant="outlined",
                                                     density="compact",
@@ -892,7 +1034,10 @@ class ShapeForgeApp(TrameApp):
                                                 )
                                             with v3.VCol(cols="6"):
                                                 v3.VFileInput(
-                                                    v_model=("custom_shape_upload", None),
+                                                    v_model=(
+                                                        "custom_shape_upload",
+                                                        None,
+                                                    ),
                                                     label="Upload .py",
                                                     accept=".py",
                                                     variant="outlined",
@@ -946,7 +1091,9 @@ class ShapeForgeApp(TrameApp):
                                         variant="outlined",
                                         color="secondary",
                                         prepend_icon="mdi-eye-outline",
-                                        disabled=("!config_valid || is_running",),
+                                        disabled=(
+                                            "!config_valid || is_running",
+                                        ),
                                         click=self.preview_initial,
                                     )
                                 with v3.VCol(cols="6"):
@@ -974,7 +1121,9 @@ class ShapeForgeApp(TrameApp):
                             with html.Div(classes="mt-3"):
                                 v3.VProgressLinear(
                                     model_value=("progress_pct", 0),
-                                    indeterminate=("is_running && progress_pct === 0",),
+                                    indeterminate=(
+                                        "is_running && progress_pct === 0",
+                                    ),
                                     color="primary",
                                     height=8,
                                     rounded=True,
@@ -997,7 +1146,9 @@ class ShapeForgeApp(TrameApp):
                             variant="outlined",
                             classes="mb-3",
                         ):
-                            with v3.VCardText(classes="py-2 px-3 d-flex flex-wrap align-center ga-2"):
+                            with v3.VCardText(
+                                classes="py-2 px-3 d-flex flex-wrap align-center ga-2"
+                            ):
                                 html.Span(
                                     "Cells:",
                                     classes="text-caption font-weight-bold text-medium-emphasis mr-1",
@@ -1046,7 +1197,9 @@ class ShapeForgeApp(TrameApp):
                                 on_render_refresh=self.refresh_studio_view,
                             )
 
-                        with html.Div(v_show="studio_subtab === 'convergence'"):
+                        with html.Div(
+                            v_show="studio_subtab === 'convergence'"
+                        ):
                             with v3.VCard(variant="outlined", classes="mb-3"):
                                 with v3.VCardText(
                                     classes="d-flex align-center justify-center pa-4",
@@ -1105,7 +1258,9 @@ class ShapeForgeApp(TrameApp):
                                 )
 
     def _build_inspector_page(self) -> None:
-        with v3.VContainer(v_show="active_page === 'inspector'", fluid=True, classes="pa-0"):
+        with v3.VContainer(
+            v_show="active_page === 'inspector'", fluid=True, classes="pa-0"
+        ):
             with v3.VRow():
                 with v3.VCol(cols="12", lg="4"):
                     with v3.VCard(variant="outlined", classes="mb-3"):
@@ -1227,7 +1382,9 @@ class ShapeForgeApp(TrameApp):
                                         ),
                                     )
 
-    def _build_metrics_card(self, *, metrics_key: str, has_solver_key: str) -> None:
+    def _build_metrics_card(
+        self, *, metrics_key: str, has_solver_key: str
+    ) -> None:
         with v3.VCard(variant="outlined", classes="mb-3"):
             v3.VCardTitle(
                 "Cell Summary & Metrics",
@@ -1239,11 +1396,26 @@ class ShapeForgeApp(TrameApp):
                         rows = [
                             ("Domain Bounds", f"{metrics_key}.bounds"),
                             ("Domain Area", f"{metrics_key}.domain_area"),
-                            ("Total Inclusions", f"{metrics_key}.total_inclusions"),
-                            ("Primary Inclusions", f"{metrics_key}.primary_inclusions"),
-                            ("Periodic Copies", f"{metrics_key}.periodic_copies"),
-                            ("Realized Volume Fraction", f"{metrics_key}.realized_vf"),
-                            ("BBox Overlap Pairs", f"{metrics_key}.bbox_overlaps"),
+                            (
+                                "Total Inclusions",
+                                f"{metrics_key}.total_inclusions",
+                            ),
+                            (
+                                "Primary Inclusions",
+                                f"{metrics_key}.primary_inclusions",
+                            ),
+                            (
+                                "Periodic Copies",
+                                f"{metrics_key}.periodic_copies",
+                            ),
+                            (
+                                "Realized Volume Fraction",
+                                f"{metrics_key}.realized_vf",
+                            ),
+                            (
+                                "BBox Overlap Pairs",
+                                f"{metrics_key}.bbox_overlaps",
+                            ),
                         ]
                         for label, expr in rows:
                             with html.Tr():
@@ -1255,7 +1427,10 @@ class ShapeForgeApp(TrameApp):
                             ("Solver Status", f"{metrics_key}.status"),
                             ("Iterations", f"{metrics_key}.iter_count"),
                             ("Final f(x)", f"{metrics_key}.final_f"),
-                            ("Elapsed Time (s)", f"{metrics_key}.elapsed_seconds"),
+                            (
+                                "Elapsed Time (s)",
+                                f"{metrics_key}.elapsed_seconds",
+                            ),
                         ]
                         for label, expr in solver_rows:
                             with html.Tr(v_if=has_solver_key):
@@ -1303,7 +1478,11 @@ def main(**kwargs: Any) -> None:
     """
     CLI entry point for launching the ``shapeforge-ui`` web application.
 
-    Forwards standard Trame CLI flags (``--port``, ``--host``, ``--server``, etc.).
+    Parameters
+    ----------
+    **kwargs : Any
+        Keyword arguments forwarded directly to ``server.start`` (in addition to
+        standard Trame CLI flags such as ``--port``, ``--host``, and ``--server``).
     """
     app = create_app()
     app.server.start(**kwargs)

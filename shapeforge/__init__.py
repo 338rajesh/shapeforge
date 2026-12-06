@@ -18,6 +18,8 @@ Features
 - Strict periodic boundary conditions (PBC) with automatic boundary wrapping and
   ghost shape generation.
 - Integrated visualization, profiling, and serialization (JSON, YAML, Pickle, NPZ).
+- Optional Trame + Vuetify 3 interactive web UI (``shapeforge[ui]`` / ``shapeforge-ui``)
+  for live YAML validation, asynchronous optimization, multi-cell inspection, and exports.
 
 Exported Symbols
 ----------------
