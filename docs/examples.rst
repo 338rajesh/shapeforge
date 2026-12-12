@@ -421,4 +421,27 @@ Python API & Extruding a 2D Cell to 3D Mesh
    cell_2d = Cell.load("output_circles/final_0.json")
    cell_2d.save("extruded_2d.stl", overwrite=True, extrude_thickness=2.0)
 
+Sample 3D Outputs
+-----------------
+
+.. list-table::
+   :align: center
+   :widths: 33 33 33
+
+   * - .. figure:: _static/sample_cells/initial_3d.png
+          :width: 100%
+          :alt: Initial random 3D spherical RVE
+
+          Initial Random 3D RVE
+     - .. figure:: _static/sample_cells/final_3d.png
+          :width: 100%
+          :alt: Optimized 3D spherical RVE
+
+          Optimized Periodic 3D RVE
+     - .. figure:: _static/sample_cells/final_3d_sliced.png
+          :width: 100%
+          :alt: Cutaway slice of 3D spherical RVE
+
+          Planar Cutaway Slice (:math:`Z = 0.55`)
+
 

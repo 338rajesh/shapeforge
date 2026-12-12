@@ -447,3 +447,92 @@ def test_ui_port_resolution_fallback_and_installer_help():
         assert "--from-repo" in res.stdout
 
 
+def test_ui_matrix_and_trim_controls(tmp_path):
+    pv = pytest.importorskip("pyvista")
+    pytest.importorskip("trame")
+    pytest.importorskip("trame_vuetify")
+    from trame.app import get_server
+
+    from shapeforge.ui.app import create_app
+
+    server = get_server(name="test_matrix_trim_ui", client_type="vue3")
+    app = create_app(server=server)
+    html_str = app.ui.html
+    assert "Matrix" in html_str
+    assert "Trim to Box" in html_str
+    assert app.state.studio_matrix_3d is True
+    assert app.state.studio_clip_3d is True
+    assert app.state.studio_bg_3d == "#ffffff"
+    assert app.state.studio_matrix_opacity_3d == 1.0
+    assert app.state.inspector_matrix_3d is True
+    assert app.state.inspector_clip_3d is True
+    assert app.state.inspector_bg_3d == "#ffffff"
+    assert app.state.inspector_matrix_opacity_3d == 1.0
+
+    app.load_preset("periodic_spheres_3d", go_to_studio=True)
+    app.preview_initial()
+    assert len(app._studio_plotter.actors) >= 3  # inclusions + matrix + box outline
+    assert tuple(app._studio_plotter.background_color.int_rgb) == (255, 255, 255)
+
+    trimmed_stl = tmp_path / "ui_trimmed.stl"
+    trimmed_stl.write_bytes(app.export_studio_cell(0, "stl"))
+    trimmed_mesh = pv.read(trimmed_stl)
+    assert trimmed_mesh.bounds[0] >= -1e-4
+    assert trimmed_mesh.bounds[1] <= 15.0 + 1e-4
+
+    # Disable matrix & clipping cleanly
+    app.state.studio_matrix_3d = False
+    app.state.studio_clip_3d = False
+    app.refresh_studio_view()
+    assert app.state.has_studio_3d is True
+
+    # Verify matrix opacity slider, planar slice UI controls, background picker & exports
+    assert "Matrix Opacity" in html_str
+    assert "Slice Plane:" in html_str
+    assert "Cutaway" in html_str
+    assert "Section" in html_str
+    assert "Background" in html_str
+
+    app.state.studio_bg_3d = "#ffffff"
+    app.state.studio_matrix_3d = True
+    app.state.studio_matrix_opacity_3d = 0.70
+    app.state.studio_slice_axis_3d = "z"
+    app.state.studio_slice_pos_3d = 0.5
+    app.state.studio_slice_mode_3d = "cutaway"
+    app.refresh_studio_view()
+    assert tuple(app._studio_plotter.background_color.int_rgb) == (255, 255, 255)
+    assert len(app.export_studio_cell(0, "png")) > 0
+
+    app.state.studio_slice_mode_3d = "section"
+    app.refresh_studio_view()
+    assert len(app.export_studio_cell(0, "png")) > 0
+
+    # Verify Fullscreen + collapsible left panel support in Studio and Inspector
+    assert "sf-viewport-card" in html_str
+    assert "sf-viewport-maximized" in html_str
+    assert "mdi-fullscreen" in html_str
+    assert "mdi-fullscreen-exit" in html_str
+    assert "studio_fullscreen" in html_str
+    assert "inspector_fullscreen" in html_str
+    assert "studio_sidebar_collapsed" in html_str
+    assert "inspector_sidebar_collapsed" in html_str
+    assert app.state.studio_fullscreen is False
+    assert app.state.inspector_fullscreen is False
+    assert app.state.studio_sidebar_collapsed is False
+    assert app.state.inspector_sidebar_collapsed is False
+
+    app.state.studio_sidebar_collapsed = True
+    app.state.studio_fullscreen = True
+    app._on_studio_sidebar_toggled()
+    assert app.state.studio_sidebar_collapsed is True
+    assert app.state.studio_fullscreen is True
+    app.state.inspector_sidebar_collapsed = True
+    app.state.inspector_fullscreen = True
+    app._on_inspector_sidebar_toggled()
+    assert app.state.inspector_sidebar_collapsed is True
+    assert app.state.inspector_fullscreen is True
+
+
+
+
+

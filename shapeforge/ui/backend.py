@@ -598,6 +598,12 @@ def populate_3d_plotter(
     *,
     periodic_tile: bool = False,
     show_domain_box: bool = True,
+    show_matrix: bool = True,
+    matrix_opacity: float = 1.0,
+    clip_to_bounds: bool = True,
+    slice_axis: str | None = None,
+    slice_position: float = 0.5,
+    slice_mode: str = "cutaway",
     opacity: float = 1.0,
     background: Any = 20,
     foreground: Any = 235,
@@ -617,6 +623,20 @@ def populate_3d_plotter(
         cell into a 2x2 grid (default: False).
     show_domain_box : bool, optional
         Whether to render the domain wireframe box (default: True).
+    show_matrix : bool, optional
+        Whether to render the translucent base matrix volume inside the bounding
+        box (default: True).
+    matrix_opacity : float, optional
+        Opacity of the base matrix volume in ``[0.05, 1.0]`` (default: 1.0).
+    clip_to_bounds : bool, optional
+        Whether to trim inclusions protruding outside the bounding box (default: True).
+    slice_axis : {'x', 'y', 'z'} or None, optional
+        Optional coordinate axis normal for planar slicing (default: None).
+    slice_position : float, optional
+        Normalized slice plane position in ``[0, 1]`` along ``slice_axis``
+        (default: 0.5).
+    slice_mode : {'cutaway', 'section'}, optional
+        Planar slicing mode (default: ``'cutaway'``).
     opacity : float, optional
         Inclusion mesh opacity in ``(0, 1]`` (default: 1.0).
     background : Any, optional
@@ -643,6 +663,12 @@ def populate_3d_plotter(
         list(cell.shapes),
         bounds=bounds,
         show_domain_box=show_domain_box,
+        show_matrix=show_matrix,
+        matrix_opacity=matrix_opacity,
+        clip_to_bounds=clip_to_bounds,
+        slice_axis=slice_axis,
+        slice_position=slice_position,
+        slice_mode=slice_mode,
         opacity=opacity,
         periodic_tile=periodic_tile,
         extrude_thickness=thickness,
@@ -716,6 +742,12 @@ def export_cell_bytes(
     *,
     plot_kwargs: dict[str, Any] | None = None,
     extrude_thickness: float | None = None,
+    show_matrix: bool = True,
+    matrix_opacity: float = 1.0,
+    clip_to_bounds: bool = True,
+    slice_axis: str | None = None,
+    slice_position: float = 0.5,
+    slice_mode: str = "cutaway",
 ) -> tuple[bytes, str]:
     """
     Serialize or render a Cell into downloadable bytes and a MIME type.
@@ -732,6 +764,19 @@ def export_cell_bytes(
     extrude_thickness : float or None, optional
         Extrusion thickness along ``+Z`` when exporting a 2D cell as a 3D mesh
         (``.vtk``, ``.vtu``, ``.stl``) or extruded 3D preview.
+    show_matrix : bool, optional
+        Whether to render the translucent base matrix box in 3D image exports.
+    matrix_opacity : float, optional
+        Base matrix opacity in 3D image exports (default: 1.0).
+    clip_to_bounds : bool, optional
+        Whether to trim protruding inclusions to the domain box in 3D image and
+        mesh exports.
+    slice_axis : {'x', 'y', 'z'} or None, optional
+        Optional coordinate axis for planar slicing in 3D image exports.
+    slice_position : float, optional
+        Normalized slice plane position in ``[0, 1]`` (default: 0.5).
+    slice_mode : {'cutaway', 'section'}, optional
+        Planar slicing mode (default: ``'cutaway'``).
 
     Returns
     -------
@@ -759,16 +804,37 @@ def export_cell_bytes(
                     bounds=bounds_3d,
                     path=out_path,
                     extrude_thickness=float(extrude_thickness),
+                    show_matrix=show_matrix,
+                    matrix_opacity=matrix_opacity,
+                    clip_to_bounds=clip_to_bounds,
+                    slice_axis=slice_axis,
+                    slice_position=slice_position,
+                    slice_mode=slice_mode,
+                )
+            elif cell.dimension == 3:
+                CellPlotter3D(**p_kwargs).plot(
+                    list(cell.shapes),
+                    bounds=cell.domain.domain,
+                    path=out_path,
+                    show_matrix=show_matrix,
+                    matrix_opacity=matrix_opacity,
+                    clip_to_bounds=clip_to_bounds,
+                    slice_axis=slice_axis,
+                    slice_position=slice_position,
+                    slice_mode=slice_mode,
                 )
             else:
                 cell.plot(f_path=out_path, **p_kwargs)
-        elif fmt_l in ("vtk", "vtu", "stl") and cell.dimension == 2:
+        elif fmt_l in ("vtk", "vtu", "stl"):
             CellPlotter3D().save_mesh(
                 cell,
                 out_path,
-                extrude_thickness=float(
-                    extrude_thickness if extrude_thickness is not None else 1.0
+                extrude_thickness=(
+                    float(extrude_thickness if extrude_thickness is not None else 1.0)
+                    if cell.dimension == 2
+                    else None
                 ),
+                clip_to_bounds=clip_to_bounds,
             )
         else:
             cell.save(f_path=out_path, overwrite=True)

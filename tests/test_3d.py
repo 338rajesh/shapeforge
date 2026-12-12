@@ -677,3 +677,143 @@ def test_3d_sampler_orientations_inclusions3d_and_multisphere_plotter(tmp_path):
         out_p = tmp_path / f"cshape.{ext}"
         c_cell.save(out_p, overwrite=True, extrude_thickness=1.5)
         assert out_p.exists() and out_p.stat().st_size > 0
+
+
+def test_3d_matrix_box_and_boundary_clipping(tmp_path):
+    """Verify matrix box default/toggle and watertight clipping to bounding box."""
+    pv = pytest.importorskip("pyvista")
+    import gbox as gb
+
+    from shapeforge.cell import CellDomain2D, Inclusions2D
+    from shapeforge.plotter import CellPlotter3D
+
+    # 1. 3D Sphere crossing x=10 boundary
+    domain_3d = CellDomain3D([0.0, 0.0, 0.0, 10.0, 10.0, 10.0])
+    shapes_3d = Inclusions3D([Sphere(1.5, [9.5, 5.0, 5.0])])
+    cell_3d = Cell(domain_3d, shapes_3d)
+
+    sp3d = CellPlotter3D(size=(128, 128))
+    pl = pv.Plotter(off_screen=True)
+    try:
+        # Matrix enabled by default -> inclusion actor + matrix actor
+        sp3d.populate_plotter(
+            pl,
+            list(cell_3d.shapes),
+            bounds=cell_3d.domain.domain,
+            show_domain_box=False,
+            show_axes=False,
+        )
+        assert len(pl.actors) == 2
+
+        # Matrix disabled -> only inclusion actor
+        sp3d.populate_plotter(
+            pl,
+            list(cell_3d.shapes),
+            bounds=cell_3d.domain.domain,
+            show_domain_box=False,
+            show_matrix=False,
+            show_axes=False,
+        )
+        assert len(pl.actors) == 1
+    finally:
+        pl.close()
+
+    # Clipped mesh stays inside [0, 10]^3 and remains manifold
+    clipped_stl = tmp_path / "clipped_3d.stl"
+    sp3d.save_mesh(cell_3d, clipped_stl)
+    clipped_mesh = pv.read(clipped_stl)
+    assert clipped_mesh.bounds[1] <= 10.0 + 1e-4
+    assert clipped_mesh.is_manifold
+
+    # Unclipped mesh extends past x=10.8
+    unclipped_stl = tmp_path / "unclipped_3d.stl"
+    sp3d.save_mesh(cell_3d, unclipped_stl, clip_to_bounds=False)
+    unclipped_mesh = pv.read(unclipped_stl)
+    assert unclipped_mesh.bounds[1] > 10.8
+
+    # 2. Extruded 2D Circle crossing x=0 boundary
+    cell_2d = Cell(
+        CellDomain2D([0.0, 0.0, 10.0, 10.0]),
+        Inclusions2D([gb.Circle(1.0, centre=[0.3, 5.0])]),
+    )
+    ext_stl = tmp_path / "clipped_ext_2d.stl"
+    cell_2d.save(ext_stl, overwrite=True, extrude_thickness=2.0)
+    ext_mesh = pv.read(ext_stl)
+    assert ext_mesh.bounds[0] >= -1e-4
+    assert np.isclose(ext_mesh.bounds[4], 0.0, atol=1e-4)
+    assert np.isclose(ext_mesh.bounds[5], 2.0, atol=1e-4)
+
+
+def test_3d_matrix_opacity_and_plane_slicing(tmp_path):
+    """Verify matrix_opacity forwarding and X/Y/Z cutaway & planar section slicing."""
+    pv = pytest.importorskip("pyvista")
+    from shapeforge.plotter import CellPlotter3D
+
+    dom = CellDomain3D([0.0, 0.0, 0.0, 10.0, 10.0, 10.0])
+    shapes = Inclusions3D([Sphere(2.0, [5.0, 5.0, 5.0])])
+    sp3d = CellPlotter3D(size=(128, 128), matrix_opacity=0.55)
+
+    # 1. Cutaway along Z=0.5 -> z <= 5.0 for both inclusion and matrix
+    pl = pv.Plotter(off_screen=True)
+    try:
+        sp3d.populate_plotter(
+            pl,
+            list(shapes),
+            bounds=dom.domain,
+            show_domain_box=False,
+            show_axes=False,
+            matrix_opacity=0.65,
+            slice_axis="z",
+            slice_position=0.5,
+            slice_mode="cutaway",
+        )
+        mesh_actors = [a for a in pl.actors.values() if isinstance(a, pv.Actor)]
+        assert len(mesh_actors) == 3  # inclusion + matrix box + slice frame
+        inc_bounds = mesh_actors[0].mapper.dataset.bounds
+        mat_actor = mesh_actors[1]
+        assert inc_bounds[5] <= 5.0 + 1e-4
+        assert np.isclose(mat_actor.prop.opacity, 0.65)
+        # Matrix cut face is inset slightly behind slice plane (z=5.0) to prevent Z-fighting
+        assert 4.95 <= mat_actor.mapper.dataset.bounds[5] < 5.0
+
+        # 2. Cross-section along Y=0.5 -> front/back planar caps straddling y=5.0
+        sp3d.populate_plotter(
+            pl,
+            list(shapes),
+            bounds=dom.domain,
+            show_domain_box=False,
+            show_axes=False,
+            slice_axis="y",
+            slice_position=0.5,
+            slice_mode="section",
+        )
+        sec_actors = [a for a in pl.actors.values() if isinstance(a, pv.Actor)]
+        assert len(sec_actors) == 3
+        sec_inc_b = sec_actors[0].mapper.dataset.bounds
+        sec_mat_b = sec_actors[1].mapper.dataset.bounds
+        assert sec_inc_b[2] < 5.0 < sec_inc_b[3]
+        assert np.isclose(sec_inc_b[2], 5.0, atol=0.02)
+        assert np.isclose(sec_inc_b[3], 5.0, atol=0.02)
+        assert np.isclose(sec_mat_b[2], 5.0, atol=1e-4)
+        assert np.isclose(sec_mat_b[3], 5.0, atol=1e-4)
+
+        with pytest.raises(ValueError, match="slice_axis"):
+            sp3d.populate_plotter(pl, list(shapes), bounds=dom.domain, slice_axis="w")
+        with pytest.raises(ValueError, match="slice_mode"):
+            sp3d.populate_plotter(
+                pl, list(shapes), bounds=dom.domain, slice_axis="x", slice_mode="bad"
+            )
+    finally:
+        pl.close()
+
+    img = sp3d.plot(
+        list(shapes),
+        bounds=dom.domain,
+        path=tmp_path / "sliced.png",
+        slice_axis="x",
+        slice_position=0.5,
+        slice_mode="cutaway",
+    )
+    assert img.shape == (128, 128, 3)
+
+

@@ -31,7 +31,7 @@ from trame.app import TrameApp, get_server
 from trame.app.file_upload import ClientFile
 from trame.decorators import change, trigger
 from trame.ui.vuetify3 import SinglePageLayout
-from trame.widgets import html
+from trame.widgets import client, html
 from trame.widgets import vuetify3 as v3
 
 from ..cell import Cell
@@ -137,6 +137,8 @@ class ShapeForgeApp(TrameApp):
                 "config_status_msg": "",
                 "config_summary": {},
                 # Generate Studio - execution & multi-cell state
+                "studio_sidebar_collapsed": False,
+                "studio_fullscreen": False,
                 "is_running": False,
                 "progress_pct": 0.0,
                 "progress_text": "Ready",
@@ -151,6 +153,13 @@ class ShapeForgeApp(TrameApp):
                 "studio_contact_circles": False,
                 "studio_periodic_tile_3d": False,
                 "studio_domain_box_3d": True,
+                "studio_matrix_3d": True,
+                "studio_matrix_opacity_3d": 1.0,
+                "studio_clip_3d": True,
+                "studio_slice_axis_3d": "off",
+                "studio_slice_pos_3d": 0.5,
+                "studio_slice_mode_3d": "cutaway",
+                "studio_bg_3d": "#ffffff",
                 "studio_opacity_3d": 1.0,
                 "studio_extrude_thickness": 1.0,
                 "studio_is_extruded_2d": False,
@@ -160,6 +169,8 @@ class ShapeForgeApp(TrameApp):
                 "convergence_image_url": "",
                 "studio_metrics": {},
                 # Cell Inspector
+                "inspector_sidebar_collapsed": False,
+                "inspector_fullscreen": False,
                 "inspector_cell_upload": None,
                 "inspector_custom_upload": None,
                 "inspector_custom_filename": "",
@@ -170,6 +181,13 @@ class ShapeForgeApp(TrameApp):
                 "inspector_contact_circles": False,
                 "inspector_periodic_tile_3d": False,
                 "inspector_domain_box_3d": True,
+                "inspector_matrix_3d": True,
+                "inspector_matrix_opacity_3d": 1.0,
+                "inspector_clip_3d": True,
+                "inspector_slice_axis_3d": "off",
+                "inspector_slice_pos_3d": 0.5,
+                "inspector_slice_mode_3d": "cutaway",
+                "inspector_bg_3d": "#ffffff",
                 "inspector_opacity_3d": 1.0,
                 "inspector_extrude_thickness": 1.0,
                 "inspector_is_extruded_2d": False,
@@ -299,6 +317,44 @@ class ShapeForgeApp(TrameApp):
             }
 
     @staticmethod
+    def _resolve_3d_colors(bg_val: Any, fg_val: Any) -> tuple[Any, Any]:
+        """Resolve 3D viewer background and auto-contrast default light inclusions."""
+        bg = bg_val if bg_val is not None else "#ffffff"
+        is_light_bg = str(bg).strip().lower() in ("#e2e8f0", "#ffffff", "white")
+        fg = fg_val if fg_val is not None else 235
+        if is_light_bg:
+            is_light_fg = False
+            if isinstance(fg, (int, float)) and fg >= 200:
+                is_light_fg = True
+            elif str(fg).strip().lower() in ("#ffffff", "white", "255", "235"):
+                is_light_fg = True
+            if is_light_fg:
+                return bg, (45, 70, 110)
+        return bg, fg
+
+    def _push_3d_view(
+        self, view_hooks: dict[str, Any] | None, *, reset_camera: bool = False
+    ) -> None:
+        """Push updated PyVista geometry to Trame and re-frame the camera cleanly."""
+        if view_hooks is None:
+            return
+        # Ensure v-show containers are unhidden in DOM before camera framing runs
+        self.state.flush()
+        view_hooks["update"](reset_camera=reset_camera)
+        if reset_camera:
+            view_hooks["reset_camera"]()
+            try:
+                loop = asyncio.get_running_loop()
+
+                def _deferred_fit() -> None:
+                    view_hooks["reset_camera"]()
+                    self.state.flush()
+
+                loop.call_later(0.15, _deferred_fit)
+            except RuntimeError:
+                pass
+
+    @staticmethod
     def _parse_extrude_thickness(raw: Any, default: float = 1.0) -> float:
         """Parse and validate a positive extrusion thickness value."""
         val = float(raw)
@@ -313,7 +369,17 @@ class ShapeForgeApp(TrameApp):
         if self._inspector_cell is not None:
             self.refresh_inspector_view()
 
-    def refresh_studio_view(self) -> None:
+    @change("studio_sidebar_collapsed", "studio_fullscreen")
+    def _on_studio_sidebar_toggled(self, **_kwargs: Any) -> None:
+        if self.state.dimension_mode == "3D" and self._studio_3d_view is not None:
+            self._push_3d_view(self._studio_3d_view, reset_camera=True)
+
+    @change("inspector_sidebar_collapsed", "inspector_fullscreen")
+    def _on_inspector_sidebar_toggled(self, **_kwargs: Any) -> None:
+        if self.state.dimension_mode == "3D" and self._inspector_3d_view is not None:
+            self._push_3d_view(self._inspector_3d_view, reset_camera=True)
+
+    def refresh_studio_view(self, *, reset_camera: bool = True) -> None:
         """
         Re-render the active Generate Studio cell viewport, convergence plot, and metrics.
 
@@ -375,22 +441,43 @@ class ShapeForgeApp(TrameApp):
                     return
 
             if self._studio_plotter is not None:
+                bg_3d, fg_3d = self._resolve_3d_colors(
+                    self.state.studio_bg_3d, style.get("foreground", 235)
+                )
                 populate_3d_plotter(
                     self._studio_plotter,
                     target_cell,
                     periodic_tile=bool(self.state.studio_periodic_tile_3d),
                     show_domain_box=bool(self.state.studio_domain_box_3d),
+                    show_matrix=bool(self.state.studio_matrix_3d),
+                    matrix_opacity=float(
+                        self.state.studio_matrix_opacity_3d
+                        if self.state.studio_matrix_opacity_3d is not None
+                        else 1.0
+                    ),
+                    clip_to_bounds=bool(self.state.studio_clip_3d),
+                    slice_axis=str(self.state.studio_slice_axis_3d or "off"),
+                    slice_position=float(
+                        self.state.studio_slice_pos_3d
+                        if self.state.studio_slice_pos_3d is not None
+                        else 0.5
+                    ),
+                    slice_mode=str(self.state.studio_slice_mode_3d or "cutaway"),
                     opacity=float(self.state.studio_opacity_3d or 1.0),
-                    background=style.get("background", 20),
-                    foreground=style.get("foreground", 235),
+                    background=bg_3d,
+                    foreground=fg_3d,
                     extrude_thickness=thickness,
                 )
-                if self._studio_3d_view is not None:
-                    self._studio_3d_view["update"]()
-                    self._studio_3d_view["reset_camera"]()
-            self.state.studio_image_url = ""
-            self.state.studio_is_extruded_2d = is_extruded
-            self.state.has_studio_3d = True
+                self.state.studio_image_url = ""
+                self.state.studio_is_extruded_2d = is_extruded
+                self.state.has_studio_3d = True
+                self._push_3d_view(
+                    self._studio_3d_view, reset_camera=reset_camera
+                )
+            else:
+                self.state.studio_image_url = ""
+                self.state.studio_is_extruded_2d = is_extruded
+                self.state.has_studio_3d = True
         else:
             mode = (
                 self.state.studio_view_mode or "final"
@@ -425,15 +512,27 @@ class ShapeForgeApp(TrameApp):
     @change(
         "selected_cell_idx",
         "studio_view_mode",
-        "studio_periodic_tile",
-        "studio_contact_circles",
         "studio_periodic_tile_3d",
-        "studio_domain_box_3d",
-        "studio_opacity_3d",
         "studio_extrude_thickness",
     )
+    def _on_studio_geometry_changed(self, **_kwargs: Any) -> None:
+        self.refresh_studio_view(reset_camera=True)
+
+    @change(
+        "studio_periodic_tile",
+        "studio_contact_circles",
+        "studio_domain_box_3d",
+        "studio_matrix_3d",
+        "studio_matrix_opacity_3d",
+        "studio_clip_3d",
+        "studio_slice_axis_3d",
+        "studio_slice_pos_3d",
+        "studio_slice_mode_3d",
+        "studio_bg_3d",
+        "studio_opacity_3d",
+    )
     def _on_studio_view_changed(self, **_kwargs: Any) -> None:
-        self.refresh_studio_view()
+        self.refresh_studio_view(reset_camera=False)
 
     def preview_initial(self) -> None:
         """
@@ -655,11 +754,31 @@ class ShapeForgeApp(TrameApp):
             thickness = self._parse_extrude_thickness(
                 self.state.studio_extrude_thickness or 1.0
             )
+        studio_style = self._current_plot_style()
+        if cell.dimension == 3 or self.state.dimension_mode == "3D":
+            bg_3d, fg_3d = self._resolve_3d_colors(
+                self.state.studio_bg_3d, studio_style.get("foreground", 235)
+            )
+            studio_style = {**studio_style, "background": bg_3d, "foreground": fg_3d}
         data, _ = export_cell_bytes(
             cell,
             fmt,
-            plot_kwargs=self._current_plot_style(),
+            plot_kwargs=studio_style,
             extrude_thickness=thickness,
+            show_matrix=bool(self.state.studio_matrix_3d),
+            matrix_opacity=float(
+                self.state.studio_matrix_opacity_3d
+                if self.state.studio_matrix_opacity_3d is not None
+                else 1.0
+            ),
+            clip_to_bounds=bool(self.state.studio_clip_3d),
+            slice_axis=str(self.state.studio_slice_axis_3d or "off"),
+            slice_position=float(
+                self.state.studio_slice_pos_3d
+                if self.state.studio_slice_pos_3d is not None
+                else 0.5
+            ),
+            slice_mode=str(self.state.studio_slice_mode_3d or "cutaway"),
         )
         return data
 
@@ -760,7 +879,7 @@ class ShapeForgeApp(TrameApp):
             "dpi": 120,
         }
 
-    def refresh_inspector_view(self) -> None:
+    def refresh_inspector_view(self, *, reset_camera: bool = True) -> None:
         """
         Re-render the uploaded cell and summary metrics in Cell Inspector.
 
@@ -799,20 +918,39 @@ class ShapeForgeApp(TrameApp):
             self.state.inspector_is_3d = self._inspector_cell.dimension == 3
             self.state.inspector_is_extruded_2d = is_extruded
             if self._inspector_plotter is not None:
+                bg_3d, fg_3d = self._resolve_3d_colors(
+                    self.state.inspector_bg_3d, style.get("foreground", 235)
+                )
                 populate_3d_plotter(
                     self._inspector_plotter,
                     self._inspector_cell,
                     periodic_tile=bool(self.state.inspector_periodic_tile_3d),
                     show_domain_box=bool(self.state.inspector_domain_box_3d),
+                    show_matrix=bool(self.state.inspector_matrix_3d),
+                    matrix_opacity=float(
+                        self.state.inspector_matrix_opacity_3d
+                        if self.state.inspector_matrix_opacity_3d is not None
+                        else 1.0
+                    ),
+                    clip_to_bounds=bool(self.state.inspector_clip_3d),
+                    slice_axis=str(self.state.inspector_slice_axis_3d or "off"),
+                    slice_position=float(
+                        self.state.inspector_slice_pos_3d
+                        if self.state.inspector_slice_pos_3d is not None
+                        else 0.5
+                    ),
+                    slice_mode=str(self.state.inspector_slice_mode_3d or "cutaway"),
                     opacity=float(self.state.inspector_opacity_3d or 1.0),
-                    background=style.get("background", 20),
-                    foreground=style.get("foreground", 235),
+                    background=bg_3d,
+                    foreground=fg_3d,
                     extrude_thickness=thickness,
                 )
-                if self._inspector_3d_view is not None:
-                    self._inspector_3d_view["update"]()
-                    self._inspector_3d_view["reset_camera"]()
-            self.state.inspector_image_url = ""
+                self.state.inspector_image_url = ""
+                self._push_3d_view(
+                    self._inspector_3d_view, reset_camera=reset_camera
+                )
+            else:
+                self.state.inspector_image_url = ""
         else:
             self.state.inspector_is_3d = False
             self.state.inspector_is_extruded_2d = False
@@ -831,18 +969,30 @@ class ShapeForgeApp(TrameApp):
         self.state.has_inspector_cell = True
 
     @change(
+        "inspector_periodic_tile_3d",
+        "inspector_extrude_thickness",
+    )
+    def _on_inspector_geometry_changed(self, **_kwargs: Any) -> None:
+        self.refresh_inspector_view(reset_camera=True)
+
+    @change(
         "inspector_periodic_tile",
         "inspector_contact_circles",
-        "inspector_periodic_tile_3d",
         "inspector_domain_box_3d",
+        "inspector_matrix_3d",
+        "inspector_matrix_opacity_3d",
+        "inspector_clip_3d",
+        "inspector_slice_axis_3d",
+        "inspector_slice_pos_3d",
+        "inspector_slice_mode_3d",
+        "inspector_bg_3d",
         "inspector_opacity_3d",
-        "inspector_extrude_thickness",
         "inspector_bg",
         "inspector_fg",
         "inspector_size",
     )
     def _on_inspector_style_changed(self, **_kwargs: Any) -> None:
-        self.refresh_inspector_view()
+        self.refresh_inspector_view(reset_camera=False)
 
     @trigger("export_inspector_cell")
     def export_inspector_cell(self, fmt: str) -> bytes:
@@ -867,11 +1017,31 @@ class ShapeForgeApp(TrameApp):
             thickness = self._parse_extrude_thickness(
                 self.state.inspector_extrude_thickness or 1.0
             )
+        insp_style = self._inspector_plot_kwargs()
+        if self._inspector_cell.dimension == 3 or self.state.dimension_mode == "3D":
+            bg_3d, fg_3d = self._resolve_3d_colors(
+                self.state.inspector_bg_3d, insp_style.get("foreground", 235)
+            )
+            insp_style = {**insp_style, "background": bg_3d, "foreground": fg_3d}
         data, _ = export_cell_bytes(
             self._inspector_cell,
             fmt,
-            plot_kwargs=self._inspector_plot_kwargs(),
+            plot_kwargs=insp_style,
             extrude_thickness=thickness,
+            show_matrix=bool(self.state.inspector_matrix_3d),
+            matrix_opacity=float(
+                self.state.inspector_matrix_opacity_3d
+                if self.state.inspector_matrix_opacity_3d is not None
+                else 1.0
+            ),
+            clip_to_bounds=bool(self.state.inspector_clip_3d),
+            slice_axis=str(self.state.inspector_slice_axis_3d or "off"),
+            slice_position=float(
+                self.state.inspector_slice_pos_3d
+                if self.state.inspector_slice_pos_3d is not None
+                else 0.5
+            ),
+            slice_mode=str(self.state.inspector_slice_mode_3d or "cutaway"),
         )
         return data
 
@@ -952,6 +1122,26 @@ class ShapeForgeApp(TrameApp):
                 )
 
             with layout.content:
+                client.Style(
+                    """
+                    .sf-viewport-maximized {
+                      position: fixed !important;
+                      top: 0 !important;
+                      left: 0 !important;
+                      right: 0 !important;
+                      bottom: 0 !important;
+                      width: 100vw !important;
+                      height: 100vh !important;
+                      z-index: 3000 !important;
+                      margin: 0 !important;
+                      border-radius: 0 !important;
+                      background-color: #ffffff !important;
+                      display: flex !important;
+                      flex-direction: column !important;
+                      overflow-y: auto !important;
+                    }
+                    """
+                )
                 with v3.VContainer(fluid=True, classes="pa-4 pa-md-6"):
                     self._build_home_page()
                     self._build_studio_page()
@@ -1140,7 +1330,7 @@ class ShapeForgeApp(TrameApp):
         ):
             with v3.VRow():
                 # ---------------- LEFT COLUMN: YAML & Solver Controls ----------------
-                with v3.VCol(cols="12", lg="5"):
+                with v3.VCol(v_show="!studio_sidebar_collapsed", cols="12", lg="5"):
                     with v3.VCard(variant="outlined", classes="mb-3"):
                         with v3.VCardTitle(
                             classes="d-flex align-center justify-space-between"
@@ -1323,7 +1513,7 @@ class ShapeForgeApp(TrameApp):
                                 )
 
                 # ---------------- RIGHT COLUMN: Multi-Cell Viewer & Export ----------------
-                with v3.VCol(cols="12", lg="7"):
+                with v3.VCol(cols="12", lg=("studio_sidebar_collapsed ? 12 : 7",)):
                     # Multi-cell selector bar
                     with v3.VCard(
                         v_if="cell_items.length > 0",
@@ -1352,23 +1542,33 @@ class ShapeForgeApp(TrameApp):
                                     filter=True,
                                 )
 
-                    # Viewer tabs
-                    with v3.VTabs(
-                        v_model=("studio_subtab", "viewport"),
-                        density="compact",
-                        color="primary",
-                        classes="mb-2",
-                    ):
-                        v3.VTab("Cell View", value="viewport")
-                        v3.VTab(
-                            "Convergence",
-                            value="convergence",
-                            disabled=("!has_records",),
-                        )
-                        v3.VTab(
-                            "Metrics",
-                            value="metrics",
-                            disabled=("!has_studio_result",),
+                    # Viewer tabs & panel minimize toggle
+                    with html.Div(classes="d-flex flex-wrap align-center justify-space-between ga-2 mb-2"):
+                        with v3.VTabs(
+                            v_model=("studio_subtab", "viewport"),
+                            density="compact",
+                            color="primary",
+                        ):
+                            v3.VTab("Cell View", value="viewport")
+                            v3.VTab(
+                                "Convergence",
+                                value="convergence",
+                                disabled=("!has_records",),
+                            )
+                            v3.VTab(
+                                "Metrics",
+                                value="metrics",
+                                disabled=("!has_studio_result",),
+                            )
+                        v3.VBtn(
+                            "{{ studio_sidebar_collapsed ? 'Show Config' : 'Hide Config' }}",
+                            size="small",
+                            variant="tonal",
+                            color="secondary",
+                            prepend_icon=(
+                                "studio_sidebar_collapsed ? 'mdi-dock-left' : 'mdi-arrow-collapse-left'",
+                            ),
+                            click="studio_sidebar_collapsed = !studio_sidebar_collapsed",
                         )
 
                     with html.Div(v_show="studio_subtab === 'viewport'"):
@@ -1379,6 +1579,7 @@ class ShapeForgeApp(TrameApp):
                                 has_initial_key="has_initial",
                                 tile_state_key="studio_periodic_tile",
                                 circles_state_key="studio_contact_circles",
+                                fullscreen_state_key="studio_fullscreen",
                                 on_render_refresh=self.refresh_studio_view,
                             )
                         with html.Div(v_show="dimension_mode === '3D'"):
@@ -1388,7 +1589,15 @@ class ShapeForgeApp(TrameApp):
                                 has_initial_key="has_initial",
                                 tile_state_key="studio_periodic_tile_3d",
                                 box_state_key="studio_domain_box_3d",
+                                matrix_state_key="studio_matrix_3d",
+                                matrix_opacity_state_key="studio_matrix_opacity_3d",
+                                clip_state_key="studio_clip_3d",
+                                slice_axis_state_key="studio_slice_axis_3d",
+                                slice_pos_state_key="studio_slice_pos_3d",
+                                slice_mode_state_key="studio_slice_mode_3d",
+                                bg_state_key="studio_bg_3d",
                                 opacity_state_key="studio_opacity_3d",
+                                fullscreen_state_key="studio_fullscreen",
                                 has_scene_key="has_studio_3d",
                                 extrude_thickness_key="studio_extrude_thickness",
                                 is_extruded_key="studio_is_extruded_2d",
@@ -1428,7 +1637,7 @@ class ShapeForgeApp(TrameApp):
             v_show="active_page === 'inspector'", fluid=True, classes="pa-0"
         ):
             with v3.VRow():
-                with v3.VCol(cols="12", lg="4"):
+                with v3.VCol(v_show="!inspector_sidebar_collapsed", cols="12", lg="4"):
                     with v3.VCard(variant="outlined", classes="mb-3"):
                         v3.VCardTitle(
                             "Load Saved Cell",
@@ -1510,12 +1719,32 @@ class ShapeForgeApp(TrameApp):
                         has_solver_key="false",
                     )
 
-                with v3.VCol(cols="12", lg="8"):
+                with v3.VCol(cols="12", lg=("inspector_sidebar_collapsed ? 12 : 8",)):
+                    with html.Div(classes="d-flex align-center justify-space-between mb-2"):
+                        v3.VBtn(
+                            "{{ inspector_sidebar_collapsed ? 'Show Panel' : 'Hide Panel' }}",
+                            size="small",
+                            variant="tonal",
+                            color="secondary",
+                            prepend_icon=(
+                                "inspector_sidebar_collapsed ? 'mdi-dock-left' : 'mdi-arrow-collapse-left'",
+                            ),
+                            click="inspector_sidebar_collapsed = !inspector_sidebar_collapsed",
+                        )
+                        v3.VChip(
+                            "{{ inspector_filename }}",
+                            v_if="inspector_sidebar_collapsed && inspector_filename",
+                            size="small",
+                            variant="tonal",
+                            color="info",
+                        )
+
                     with html.Div(v_show="dimension_mode === '2D'"):
                         build_2d_viewport(
                             image_state_key="inspector_image_url",
                             tile_state_key="inspector_periodic_tile",
                             circles_state_key="inspector_contact_circles",
+                            fullscreen_state_key="inspector_fullscreen",
                             empty_message="Upload a saved .json, .yaml, .pkl, or .npz cell file on the left to inspect and re-export it.",
                             on_render_refresh=self.refresh_inspector_view,
                         )
@@ -1525,7 +1754,15 @@ class ShapeForgeApp(TrameApp):
                             plotter=self._inspector_plotter,
                             tile_state_key="inspector_periodic_tile_3d",
                             box_state_key="inspector_domain_box_3d",
+                            matrix_state_key="inspector_matrix_3d",
+                            matrix_opacity_state_key="inspector_matrix_opacity_3d",
+                            clip_state_key="inspector_clip_3d",
+                            slice_axis_state_key="inspector_slice_axis_3d",
+                            slice_pos_state_key="inspector_slice_pos_3d",
+                            slice_mode_state_key="inspector_slice_mode_3d",
+                            bg_state_key="inspector_bg_3d",
                             opacity_state_key="inspector_opacity_3d",
+                            fullscreen_state_key="inspector_fullscreen",
                             has_scene_key="has_inspector_cell",
                             extrude_thickness_key="inspector_extrude_thickness",
                             is_extruded_key="inspector_is_extruded_2d",

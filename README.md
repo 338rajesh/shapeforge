@@ -12,11 +12,18 @@ A high-performance Python package for generating 2D and 3D Representative Volume
 
 ---
 
-Sample generated cells with $65\%$ of area fraction occupied by shapes. 
+Sample generated **2D** cells with $65\%$ area fraction occupied by elliptical and circular inclusions:
+
 | Initial Random Cell | Optimized Non-Overlapping Cell |
 | :-----------------: | :----------------------------: |
 | ![Example initial output](docs/_static/sample_cells/initial_0.png) | ![Example final output](docs/_static/sample_cells/final_0.png) |
 | ![Example initial output](docs/_static/sample_cells/initial_1.png) | ![Example final output](docs/_static/sample_cells/final_1.png) |
+
+Sample generated **3D** periodic spherical RVE with $30\%$ volume fraction (clipped cleanly to the domain box):
+
+| Initial Random 3D Cell | Optimized Non-Overlapping 3D Cell | Planar Cutaway Slice ($Z = 0.55$) |
+| :--------------------: | :-------------------------------: | :-------------------------------: |
+| ![Initial 3D spherical RVE](docs/_static/sample_cells/initial_3d.png) | ![Optimized 3D spherical RVE](docs/_static/sample_cells/final_3d.png) | ![Cutaway slice of 3D spherical RVE](docs/_static/sample_cells/final_3d_sliced.png) |
 
 ---
 
@@ -279,15 +286,31 @@ shapeforge config.yaml --custom-shapes shapes/my_custom_shapes.py
 
 ---
 
-### 3. Interactive Web Studio (`shapeforge-ui`)
+## Interactive Web Studio (`shapeforge-ui`)
+
+Launch the Trame + Vuetify 3 browser studio for interactive 2D/3D RVE generation, live YAML editing and validation, PyVista 3D inspection (with matrix opacity, bounding-box clipping, planar slicing, and fullscreen mode), 2D-to-3D extrusion, and multi-format export:
 
 ```bash
 shapeforge-ui
 ```
 
-Open the browser studio for 2D/3D presets, live YAML validation, interactive PyVista 3D inspection, 2D-to-3D extrusion with custom thickness, and `.png`/`.pdf`/`.json`/`.yaml`/`.npz`/`.vtk`/`.vtu`/`.stl` exports.
+### UI Screenshots
 
-### 4. 3D Spherical RVE Example
+**Home — Feature Overview & Quick-Start Presets**
+
+![ShapeForge Studio Home](docs/_static/ui/HomeSF.png)
+
+**Generate Studio — Live YAML Editor & Interactive 3D PyVista Viewport**
+
+![ShapeForge Generate Studio](docs/_static/ui/GenerationSF.png)
+
+**Cell Inspector — Saved RVE Metrics, Planar Slicing & Mesh Export**
+
+![ShapeForge Cell Inspector](docs/_static/ui/InspectorSF.png)
+
+---
+
+## 3D Spherical RVE Example
 
 ```yaml
 domain:
